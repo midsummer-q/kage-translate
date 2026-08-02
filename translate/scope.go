@@ -1,0 +1,323 @@
+package translate
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/andybalholm/cascadia"
+	"golang.org/x/net/html"
+)
+
+// ErrContentScope tells the caller to request an explicit content root.
+var ErrContentScope = errors.New("content root could not be identified; use --selector")
+
+// ValidateSelector accepts the documented small, predictable CSS subset.
+func ValidateSelector(selector string) error {
+	selector = strings.TrimSpace(selector)
+	if selector == "" {
+		return nil
+	}
+	i := 0
+	expectCompound := true
+	for i < len(selector) {
+		if !expectCompound {
+			return fmt.Errorf("content selector is invalid")
+		}
+		var ok bool
+		i, ok = scanCompound(selector, i)
+		if !ok {
+			return fmt.Errorf("content selector uses unsupported syntax")
+		}
+		expectCompound = false
+		spaces := 0
+		for i < len(selector) && isCSSSpace(selector[i]) {
+			i++
+			spaces++
+		}
+		if i == len(selector) {
+			break
+		}
+		if selector[i] == '>' {
+			i++
+			for i < len(selector) && isCSSSpace(selector[i]) {
+				i++
+			}
+			expectCompound = true
+			continue
+		}
+		if spaces > 0 {
+			expectCompound = true
+			continue
+		}
+		return fmt.Errorf("content selector uses unsupported syntax")
+	}
+	if expectCompound {
+		return fmt.Errorf("content selector is incomplete")
+	}
+	return nil
+}
+
+func scanCompound(selector string, start int) (int, bool) {
+	i := start
+	saw := false
+	if i < len(selector) && isIdentStart(selector[i]) {
+		i = scanIdentifier(selector, i)
+		saw = true
+	}
+	for i < len(selector) && (selector[i] == '#' || selector[i] == '.') {
+		i++
+		if i >= len(selector) || !isIdentStart(selector[i]) {
+			return start, false
+		}
+		i = scanIdentifier(selector, i)
+		saw = true
+	}
+	return i, saw
+}
+
+func scanIdentifier(value string, start int) int {
+	i := start + 1
+	for i < len(value) && isIdentContinue(value[i]) {
+		i++
+	}
+	return i
+}
+
+func isIdentStart(value byte) bool {
+	return value == '_' || value == '-' || value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
+}
+
+func isIdentContinue(value byte) bool {
+	return isIdentStart(value) || value >= '0' && value <= '9'
+}
+
+func isCSSSpace(value byte) bool {
+	return value == ' ' || value == '\t' || value == '\r' || value == '\n' || value == '\f'
+}
+
+// FindContentRoots chooses explicit, semantic, or conservatively scored roots.
+func FindContentRoots(doc *html.Node, cfg Config) ([]*html.Node, error) {
+	if doc == nil {
+		return nil, ErrContentScope
+	}
+	if strings.TrimSpace(cfg.Selector) != "" {
+		if err := ValidateSelector(cfg.Selector); err != nil {
+			return nil, err
+		}
+		selector, err := cascadia.Parse(strings.TrimSpace(cfg.Selector))
+		if err != nil {
+			return nil, fmt.Errorf("content selector is invalid")
+		}
+		matches := cascadia.QueryAll(doc, selector)
+		visible := matches[:0]
+		for _, node := range matches {
+			if !hiddenBySelfOrAncestor(node) {
+				visible = append(visible, node)
+			}
+		}
+		if len(visible) == 0 {
+			return nil, ErrContentScope
+		}
+		return visible, nil
+	}
+	if cfg.Scope == ScopeAll {
+		if body := firstVisibleElement(doc, func(node *html.Node) bool { return node.Data == "body" }); body != nil {
+			return []*html.Node{body}, nil
+		}
+		return nil, ErrContentScope
+	}
+	if cfg.Scope != ScopeMain {
+		return nil, ErrContentScope
+	}
+
+	for _, predicate := range []func(*html.Node) bool{
+		func(node *html.Node) bool { return node.Data == "main" },
+		func(node *html.Node) bool { return node.Data == "article" },
+		func(node *html.Node) bool { return strings.EqualFold(attrValue(node, "role"), "main") },
+	} {
+		matches := visibleElements(doc, predicate)
+		if len(matches) == 1 {
+			return matches, nil
+		}
+	}
+	return heuristicContentRoot(doc)
+}
+
+type scopeScore struct {
+	node         *html.Node
+	score        int
+	visibleChars int
+}
+
+func heuristicContentRoot(doc *html.Node) ([]*html.Node, error) {
+	candidates := visibleElements(doc, func(node *html.Node) bool {
+		return node.Data == "div" || node.Data == "section" || node.Data == "td"
+	})
+	scores := make([]scopeScore, 0, len(candidates))
+	for _, candidate := range candidates {
+		visibleChars, linkChars, paragraphs, headings := contentStats(candidate)
+		if visibleChars < 80 {
+			continue
+		}
+		scores = append(scores, scopeScore{
+			node:         candidate,
+			visibleChars: visibleChars,
+			score:        visibleChars - 2*linkChars + 40*paragraphs + 20*headings,
+		})
+	}
+	scores = removeRedundantAncestors(scores)
+	if len(scores) == 0 {
+		return nil, ErrContentScope
+	}
+	sort.SliceStable(scores, func(i, j int) bool { return scores[i].score > scores[j].score })
+	winner := scores[0]
+	if winner.score <= 0 {
+		return nil, ErrContentScope
+	}
+	if len(scores) > 1 {
+		runnerUp := scores[1]
+		if runnerUp.score > 0 && winner.score*100 < runnerUp.score*120 {
+			return nil, ErrContentScope
+		}
+	}
+	return []*html.Node{winner.node}, nil
+}
+
+func removeRedundantAncestors(scores []scopeScore) []scopeScore {
+	filtered := make([]scopeScore, 0, len(scores))
+	for i, candidate := range scores {
+		redundant := false
+		for j, other := range scores {
+			if i == j || !isDescendant(other.node, candidate.node) {
+				continue
+			}
+			if other.visibleChars*100 >= candidate.visibleChars*80 && other.score*100 >= candidate.score*80 {
+				redundant = true
+				break
+			}
+		}
+		if !redundant {
+			filtered = append(filtered, candidate)
+		}
+	}
+	return filtered
+}
+
+func isDescendant(node, ancestor *html.Node) bool {
+	for cursor := node.Parent; cursor != nil; cursor = cursor.Parent {
+		if cursor == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+func visibleElements(root *html.Node, predicate func(*html.Node) bool) []*html.Node {
+	result := make([]*html.Node, 0, 8)
+	var walk func(*html.Node, bool)
+	walk = func(node *html.Node, ancestorHidden bool) {
+		hidden := ancestorHidden || nodeHidden(node)
+		if !hidden && node.Type == html.ElementNode && predicate(node) {
+			result = append(result, node)
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child, hidden)
+		}
+	}
+	walk(root, false)
+	return result
+}
+
+func firstVisibleElement(root *html.Node, predicate func(*html.Node) bool) *html.Node {
+	matches := visibleElements(root, predicate)
+	if len(matches) == 0 {
+		return nil
+	}
+	return matches[0]
+}
+
+func hiddenBySelfOrAncestor(node *html.Node) bool {
+	for cursor := node; cursor != nil; cursor = cursor.Parent {
+		if nodeHidden(cursor) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeHidden(node *html.Node) bool {
+	if node.Type != html.ElementNode {
+		return false
+	}
+	for _, attribute := range node.Attr {
+		switch {
+		case strings.EqualFold(attribute.Key, "hidden"):
+			return true
+		case strings.EqualFold(attribute.Key, "aria-hidden") && strings.EqualFold(strings.TrimSpace(attribute.Val), "true"):
+			return true
+		case strings.EqualFold(attribute.Key, "style"):
+			for _, declaration := range strings.Split(strings.ToLower(attribute.Val), ";") {
+				parts := strings.SplitN(declaration, ":", 2)
+				if len(parts) != 2 {
+					continue
+				}
+				property := strings.TrimSpace(parts[0])
+				value := strings.TrimSpace(parts[1])
+				value = strings.TrimSpace(strings.TrimSuffix(value, "!important"))
+				if property == "display" && value == "none" || property == "visibility" && value == "hidden" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func attrValue(node *html.Node, key string) string {
+	for _, attribute := range node.Attr {
+		if strings.EqualFold(attribute.Key, key) {
+			return attribute.Val
+		}
+	}
+	return ""
+}
+
+func contentStats(root *html.Node) (visibleChars, linkChars, paragraphs, headings int) {
+	var walk func(*html.Node, bool, bool)
+	walk = func(node *html.Node, ancestorHidden, inLink bool) {
+		hidden := ancestorHidden || nodeHidden(node)
+		if hidden {
+			return
+		}
+		if node.Type == html.ElementNode {
+			if node.Data == "script" || node.Data == "style" || node.Data == "svg" || node.Data == "math" {
+				return
+			}
+			if node.Data == "a" {
+				inLink = true
+			}
+			if node.Data == "p" {
+				paragraphs++
+			}
+			if len(node.Data) == 2 && node.Data[0] == 'h' && node.Data[1] >= '1' && node.Data[1] <= '6' {
+				headings++
+			}
+		}
+		if node.Type == html.TextNode {
+			text := strings.Join(strings.Fields(node.Data), " ")
+			count := utf8.RuneCountInString(text)
+			visibleChars += count
+			if inLink {
+				linkChars += count
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child, hidden, inLink)
+		}
+	}
+	walk(root, false, false)
+	return visibleChars, linkChars, paragraphs, headings
+}

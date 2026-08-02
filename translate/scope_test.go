@@ -1,0 +1,173 @@
+package translate
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"golang.org/x/net/html"
+)
+
+func TestValidateSelectorAcceptsDocumentedSubset(t *testing.T) {
+	for _, selector := range []string{"", "main", "#content", ".manual article", "main > article", "div.manual#content > p.note"} {
+		t.Run(selector, func(t *testing.T) {
+			if err := ValidateSelector(selector); err != nil {
+				t.Fatalf("ValidateSelector(%q) error = %v", selector, err)
+			}
+		})
+	}
+}
+
+func TestValidateSelectorRejectsUnsupportedOrMalformedSyntax(t *testing.T) {
+	for _, selector := range []string{
+		"[role=main]",
+		"main:first-child",
+		"main, article",
+		"main + article",
+		"main ~ article",
+		"> main",
+		"main >",
+		"main >> article",
+		"div#",
+		".",
+	} {
+		t.Run(selector, func(t *testing.T) {
+			if err := ValidateSelector(selector); err == nil {
+				t.Fatalf("ValidateSelector(%q) error = nil, want rejection", selector)
+			}
+		})
+	}
+}
+
+func TestFindContentRootsUsesExplicitSelector(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><nav>`+repeatedLinks()+`</nav><div id="content"><p>`+scopeLongText()+`</p></div></body></html>`)
+	cfg := Config{Scope: ScopeMain, Selector: "#content"}
+	roots, err := FindContentRoots(doc, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || attrValue(roots[0], "id") != "content" {
+		t.Fatalf("roots = %v, want #content", roots)
+	}
+}
+
+func TestFindContentRootsDoesNotBroadenMissingExplicitSelector(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><main><p>`+scopeLongText()+`</p></main></body></html>`)
+	cfg := Config{Scope: ScopeMain, Selector: "#missing"}
+	_, err := FindContentRoots(doc, cfg)
+	if !errors.Is(err, ErrContentScope) {
+		t.Fatalf("error = %v, want ErrContentScope", err)
+	}
+}
+
+func TestFindContentRootsPrefersVisibleSemanticMain(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><main><article><p>`+scopeLongText()+`</p></article></main></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || roots[0].Data != "main" {
+		t.Fatalf("root = %v, want main", roots)
+	}
+}
+
+func TestFindContentRootsUsesVisibleRoleMain(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><div role="main"><p>`+scopeLongText()+`</p></div></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || attrValue(roots[0], "role") != "main" {
+		t.Fatalf("root = %v, want role=main", roots)
+	}
+}
+
+func TestFindContentRootsIgnoresHiddenSemanticCandidate(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><main hidden><p>`+scopeLongText()+`</p></main><section><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || roots[0].Data != "section" {
+		t.Fatalf("root = %v, want visible section", roots)
+	}
+}
+
+func TestFindContentRootsIgnoresImportantInlineHiddenCandidate(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><main style="DISPLAY: none !important"><p>`+scopeLongText()+`</p></main><section id="visible"><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || attrValue(roots[0], "id") != "visible" {
+		t.Fatalf("root = %v, want #visible", roots)
+	}
+}
+
+func TestFindContentRootsScopeAllUsesBody(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><nav>Menu</nav><p>Text</p></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeAll})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || roots[0].Data != "body" {
+		t.Fatalf("root = %v, want body", roots)
+	}
+}
+
+func TestFindContentRootsHeuristicBeatsLinkHeavyNavigation(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><div class="nav">`+repeatedLinks()+`</div><section id="lesson"><h1>Lesson</h1><p>`+scopeLongText()+scopeLongText()+`</p><p>`+scopeLongText()+`</p></section></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || attrValue(roots[0], "id") != "lesson" {
+		t.Fatalf("root = %v, want #lesson", roots)
+	}
+}
+
+func TestFindContentRootsHeuristicPrefersSpecificNestedCandidate(t *testing.T) {
+	text := scopeLongText() + scopeLongText()
+	doc := parseScopeHTML(t, `<html><body><div id="wrapper"><section id="lesson"><p>`+text+`</p></section></div></body></html>`)
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || attrValue(roots[0], "id") != "lesson" {
+		t.Fatalf("root = %v, want nested #lesson", roots)
+	}
+}
+
+func TestFindContentRootsRejectsAmbiguousCandidates(t *testing.T) {
+	text := scopeLongText() + scopeLongText()
+	doc := parseScopeHTML(t, `<html><body><section id="one"><p>`+text+`</p></section><section id="two"><p>`+text+`</p></section></body></html>`)
+	_, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if !errors.Is(err, ErrContentScope) {
+		t.Fatalf("error = %v, want ErrContentScope", err)
+	}
+}
+
+func TestFindContentRootsRejectsShortCandidate(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><section><p>Too short.</p></section></body></html>`)
+	_, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if !errors.Is(err, ErrContentScope) {
+		t.Fatalf("error = %v, want ErrContentScope", err)
+	}
+}
+
+func parseScopeHTML(t *testing.T, source string) *html.Node {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func scopeLongText() string {
+	return "This documentation paragraph contains enough meaningful explanatory prose for conservative main content detection to accept it. "
+}
+
+func repeatedLinks() string {
+	return `<a href="/a">Alpha</a><a href="/b">Beta</a><a href="/c">Gamma</a><a href="/d">Delta</a>`
+}
