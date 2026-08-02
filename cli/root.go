@@ -34,10 +34,7 @@ func Execute(ctx context.Context) int {
 	opts := []fang.Option{
 		fang.WithVersion(Version),
 	}
-	if err := fang.Execute(ctx, root, opts...); err != nil {
-		return 1
-	}
-	return 0
+	return exitCode(fang.Execute(ctx, root, opts...))
 }
 
 // newRoot assembles the command tree.
@@ -54,6 +51,7 @@ func newRoot() *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.AddCommand(newCloneCmd())
+	root.AddCommand(newTranslateCmd())
 	root.AddCommand(newServeCmd())
 	root.AddCommand(newPackCmd())
 	root.AddCommand(newOpenCmd())

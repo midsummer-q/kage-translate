@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	defaultDeepSeekEndpoint = "https://api.deepseek.com/chat/completions"
-	defaultDeepSeekModel    = "deepseek-chat"
-	maxDeepSeekResponse     = int64(8 << 20)
-	maxDeepSeekAttempts     = 4
+	// DeepSeekEndpoint is the only production endpoint used by the CLI.
+	DeepSeekEndpoint     = "https://api.deepseek.com/chat/completions"
+	defaultDeepSeekModel = "deepseek-chat"
+	maxDeepSeekResponse  = int64(8 << 20)
+	maxDeepSeekAttempts  = 4
 )
 
 var segmentIDPattern = regexp.MustCompile(`^seg-[0-9]{6}$`)
@@ -71,7 +72,7 @@ func NewDeepSeekProvider(options DeepSeekOptions) (Provider, error) {
 	}
 	endpoint := strings.TrimSpace(options.Endpoint)
 	if endpoint == "" {
-		endpoint = defaultDeepSeekEndpoint
+		endpoint = DeepSeekEndpoint
 	}
 	parsed, err := url.ParseRequestURI(endpoint)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {

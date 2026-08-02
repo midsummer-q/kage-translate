@@ -1,0 +1,131 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+
+	core "github.com/tamnd/kage/translate"
+)
+
+func TestTranslateCommandFlagSurfaceAndDefaults(t *testing.T) {
+	cmd := newTranslateCmd()
+	wants := map[string]struct {
+		defaultValue string
+		flagType     string
+	}{
+		"out":        {defaultValue: "", flagType: "string"},
+		"to":         {defaultValue: "zh-CN", flagType: "string"},
+		"scope":      {defaultValue: "main", flagType: "string"},
+		"selector":   {defaultValue: "", flagType: "string"},
+		"max-pages":  {defaultValue: "0", flagType: "int"},
+		"include":    {defaultValue: "[]", flagType: "stringSlice"},
+		"exclude":    {defaultValue: "[]", flagType: "stringSlice"},
+		"glossary":   {defaultValue: "", flagType: "string"},
+		"model":      {defaultValue: "deepseek-chat", flagType: "string"},
+		"batch-size": {defaultValue: "20", flagType: "int"},
+		"workers":    {defaultValue: "3", flagType: "int"},
+	}
+	for name, want := range wants {
+		flag := cmd.Flags().Lookup(name)
+		if flag == nil {
+			t.Errorf("missing --%s", name)
+			continue
+		}
+		if flag.DefValue != want.defaultValue || flag.Value.Type() != want.flagType {
+			t.Errorf("--%s default/type = %q/%q, want %q/%q", name, flag.DefValue, flag.Value.Type(), want.defaultValue, want.flagType)
+		}
+	}
+	if !strings.Contains(cmd.Short, "翻译") || !strings.Contains(cmd.Long, "DeepSeek") {
+		t.Fatalf("command help is not Chinese translation guidance: %q / %q", cmd.Short, cmd.Long)
+	}
+}
+
+func TestTranslateCommandValidatesBeforeReadingAPIKey(t *testing.T) {
+	source := t.TempDir()
+	oldGetenv := translationGetenv
+	defer func() { translationGetenv = oldGetenv }()
+	keyReads := 0
+	translationGetenv = func(string) string { keyReads++; return "" }
+	cmd := newTranslateCmd()
+	cmd.SetArgs([]string{source, "--workers", "0"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if err == nil || keyReads != 0 {
+		t.Fatalf("invalid config err=%v, key reads=%d", err, keyReads)
+	}
+	if strings.Contains(err.Error(), "API Key") || strings.Contains(err.Error(), "DEEPSEEK_API_KEY") {
+		t.Fatalf("credential check masked invalid config: %v", err)
+	}
+}
+
+func TestTranslateCommandRejectsMissingAPIKey(t *testing.T) {
+	source := t.TempDir()
+	oldGetenv := translationGetenv
+	defer func() { translationGetenv = oldGetenv }()
+	translationGetenv = func(string) string { return "   " }
+	cmd := newTranslateCmd()
+	cmd.SetArgs([]string{source})
+	err := cmd.Execute()
+	if exitCode(err) != 1 || !strings.Contains(err.Error(), "DEEPSEEK_API_KEY") {
+		t.Fatalf("missing key error/code = %v/%d", err, exitCode(err))
+	}
+}
+
+func TestTranslateCommandMapsResultsAndDoesNotLeakAPIKey(t *testing.T) {
+	const sentinel = "sk-cli-secret-sentinel"
+	tests := []struct {
+		name   string
+		result core.Result
+		err    error
+		code   int
+	}{
+		{name: "success", result: core.Result{OutDir: "translated", Report: core.Report{Succeeded: []string{"a.html"}, CacheHits: 2, APIRequests: 1}}, code: 0},
+		{name: "partial", result: core.Result{OutDir: "translated", Report: core.Report{Succeeded: []string{"a.html"}, Failed: []string{"b.html"}}}, code: 2},
+		{name: "fatal", err: &core.ProviderError{Kind: core.ProviderErrorAuthentication}, code: 1},
+		{name: "cancelled", result: core.Result{OutDir: "translated", Report: core.Report{Cancelled: true}}, err: context.Canceled, code: 130},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			source := t.TempDir()
+			oldGetenv := translationGetenv
+			oldRun := runTranslation
+			defer func() {
+				translationGetenv = oldGetenv
+				runTranslation = oldRun
+			}()
+			translationGetenv = func(string) string { return sentinel }
+			runTranslation = func(context.Context, core.Config, core.Provider, core.EmitFunc) (core.Result, error) {
+				return test.result, test.err
+			}
+			var stdout, stderr bytes.Buffer
+			cmd := newTranslateCmd()
+			cmd.SetArgs([]string{source})
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			err := cmd.Execute()
+			if got := exitCode(err); got != test.code {
+				t.Fatalf("exit code = %d, want %d (err %v)", got, test.code, err)
+			}
+			combined := stdout.String() + stderr.String()
+			if err != nil {
+				combined += err.Error()
+			}
+			if strings.Contains(combined, sentinel) {
+				t.Fatalf("CLI leaked API key: %s", combined)
+			}
+			if test.result.OutDir != "" && !strings.Contains(stdout.String(), "输出目录") {
+				t.Fatalf("summary missing output directory: %q", stdout.String())
+			}
+		})
+	}
+}
+
+func TestTranslateCommandIsRegistered(t *testing.T) {
+	command, _, err := newRoot().Find([]string{"translate"})
+	if err != nil || command == nil || command.Name() != "translate" {
+		t.Fatalf("translate command registration = %#v, err %v", command, err)
+	}
+}
