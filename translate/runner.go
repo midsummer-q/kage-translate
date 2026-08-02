@@ -318,9 +318,43 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 		if batchResult.APIRequests < 0 || !validBatchTranslations(batch, batchResult.Translations) {
 			return runner.failPage(page, FailureResponseValidation, outcome)
 		}
+		invalidItems := make([]keyedSegment, 0)
 		for _, item := range batchItems {
 			translated := batchResult.Translations[item.segment.ID]
 			if !validDocumentSegment(segmentDocument, item.segment.ID, translated) {
+				invalidItems = append(invalidItems, item)
+				continue
+			}
+			if err := runner.cache.Put(item.key, translated); err != nil {
+				outcome.fatal = err
+				return outcome
+			}
+			translations[item.segment.ID] = translated
+		}
+		for _, item := range invalidItems {
+			if err := ctx.Err(); err != nil {
+				outcome.cancelled = true
+				return outcome
+			}
+			singleton := []Segment{item.segment}
+			retryResult, retryErr := runner.provider.Translate(ctx, singleton, runner.cfg.TargetLanguage, runner.glossary)
+			outcome.apiRequests += retryResult.APIRequests
+			if retryErr != nil {
+				if ctx.Err() != nil || errors.Is(retryErr, context.Canceled) || errors.Is(retryErr, context.DeadlineExceeded) {
+					outcome.cancelled = true
+					return outcome
+				}
+				failed := runner.failPage(page, classifyProviderFailure(retryErr), outcome)
+				var typed *ProviderError
+				if errors.As(retryErr, &typed) &&
+					(typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
+					failed.fatal = retryErr
+				}
+				return failed
+			}
+			translated := retryResult.Translations[item.segment.ID]
+			if retryResult.APIRequests < 0 || !validBatchTranslations(singleton, retryResult.Translations) ||
+				!validDocumentSegment(segmentDocument, item.segment.ID, translated) {
 				return runner.failPage(page, FailureResponseValidation, outcome)
 			}
 			if err := runner.cache.Put(item.key, translated); err != nil {

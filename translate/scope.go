@@ -170,7 +170,15 @@ func heuristicContentRoot(doc *html.Node) ([]*html.Node, error) {
 	}
 	scores = removeRedundantAncestors(scores)
 	if len(scores) == 0 {
-		return nil, ErrContentScope
+		body := firstVisibleElement(doc, func(node *html.Node) bool { return node.Data == "body" })
+		if body == nil {
+			return nil, ErrContentScope
+		}
+		visibleChars, linkChars, paragraphs, headings := contentStats(body)
+		if visibleChars < 80 || paragraphs < 2 || headings < 1 || visibleChars-2*linkChars <= 0 {
+			return nil, ErrContentScope
+		}
+		return []*html.Node{body}, nil
 	}
 	sort.SliceStable(scores, func(i, j int) bool { return scores[i].score > scores[j].score })
 	winner := scores[0]
@@ -293,7 +301,7 @@ func contentStats(root *html.Node) (visibleChars, linkChars, paragraphs, heading
 			return
 		}
 		if node.Type == html.ElementNode {
-			if node.Data == "script" || node.Data == "style" || node.Data == "svg" || node.Data == "math" {
+			if isExcludedTranslationElement(node.Data) {
 				return
 			}
 			if node.Data == "a" {

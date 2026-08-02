@@ -138,6 +138,25 @@ func TestFindContentRootsHeuristicPrefersSpecificNestedCandidate(t *testing.T) {
 	}
 }
 
+func TestFindContentRootsUsesBodyForTexinfoStyleTopLevelProse(t *testing.T) {
+	longCode := strings.Repeat("command output and debugger symbols ", 20)
+	doc := parseScopeHTML(t, `<html><body>`+
+		`<div class="header"><p>Next: <a href="/next">Next</a>, Up: <a href="/top">Top</a></p></div>`+
+		`<h2>A Sample Session</h2>`+
+		`<p>`+scopeLongText()+`</p>`+
+		`<div class="smallexample"><pre>`+longCode+`</pre></div>`+
+		`<p>`+scopeLongText()+`</p>`+
+		`</body></html>`)
+
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || roots[0].Data != "body" {
+		t.Fatalf("root = %s.%s, want body", roots[0].Data, attrValue(roots[0], "class"))
+	}
+}
+
 func TestFindContentRootsRejectsAmbiguousCandidates(t *testing.T) {
 	text := scopeLongText() + scopeLongText()
 	doc := parseScopeHTML(t, `<html><body><section id="one"><p>`+text+`</p></section><section id="two"><p>`+text+`</p></section></body></html>`)

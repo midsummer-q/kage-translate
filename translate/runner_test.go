@@ -216,6 +216,38 @@ func TestRunContinuesAfterPageLevelScopeFailure(t *testing.T) {
 	}
 }
 
+func TestRunRetriesOnlyMarkerInvalidBatchSegmentsIndividually(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeTestFile(t, filepath.Join(source, "page.html"),
+		`<!doctype html><html><body><main><p>First prose.</p><p>Second prose.</p></main></body></html>`)
+	provider := &markerRetryProvider{}
+	cfg := DefaultConfig(source)
+	cfg.OutDir = out
+	cfg.Workers = 1
+	cfg.BatchSize = 20
+
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Succeeded) != 1 || len(result.Report.Failed) != 0 {
+		t.Fatalf("unexpected result: %#v", result.Report)
+	}
+	if result.Report.APIRequests != 2 || provider.callCount() != 2 {
+		t.Fatalf("API requests = %d, provider calls = %d, want one batch and one singleton retry",
+			result.Report.APIRequests, provider.callCount())
+	}
+	data, err := os.ReadFile(filepath.Join(out, "page.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "第一段。") || !strings.Contains(string(data), "第二段。") {
+		t.Fatalf("singleton retry did not produce complete translation: %s", data)
+	}
+}
+
 type fakeProvider struct {
 	mu        sync.Mutex
 	calls     int
@@ -266,6 +298,34 @@ type concurrencyProvider struct {
 	mu        sync.Mutex
 	active    int
 	maxActive int
+}
+
+type markerRetryProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (provider *markerRetryProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.mu.Lock()
+	provider.calls++
+	provider.mu.Unlock()
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		text := strings.ReplaceAll(segment.Text, "First prose.", "第一段。")
+		text = strings.ReplaceAll(text, "Second prose.", "第二段。")
+		translations[segment.ID] = text
+	}
+	if len(segments) > 1 {
+		first := segments[0].ID
+		translations[first] = strings.Replace(translations[first], "[[KAGE_T0]]", "", 1)
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+func (provider *markerRetryProvider) callCount() int {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	return provider.calls
 }
 
 func (provider *concurrencyProvider) Translate(ctx context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
