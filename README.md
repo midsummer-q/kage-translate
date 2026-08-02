@@ -84,9 +84,22 @@ kage pack paulgraham.com --format binary -o paulgraham
 | Command | What it does |
 | --- | --- |
 | `kage clone <url>` | render a site in headless Chrome and write a browsable, script-free mirror |
+| `kage translate <mirror-dir>` | translate an existing mirror with DeepSeek while preserving its HTML structure and assets |
 | `kage serve [dir]` | preview a cloned folder over a local HTTP server |
 | `kage pack <mirror-dir>` | collapse a mirror into one ZIM archive, a self-contained viewer binary, or a double-click app |
 | `kage open <file.zim>` | serve a packed ZIM back for offline reading |
+
+## Translate a mirror
+
+`kage translate` creates a separate translated mirror from an existing clone. It defaults to Simplified Chinese, translates the main content, resumes interrupted work, and never modifies the source mirror. The API key comes only from `DEEPSEEK_API_KEY`; it is not written to configuration, cache, state, reports, or logs.
+
+```powershell
+$env:DEEPSEEK_API_KEY = Read-Host "DeepSeek API Key"
+kage translate "$HOME\data\kage\example.com"
+kage serve "$HOME\data\kage\example.com-zh-CN"
+```
+
+The complete Windows workflow, page filters, selectors, reports, resume behavior, and packing commands are documented in [docs/translation.md](docs/translation.md).
 
 ## Clone
 
