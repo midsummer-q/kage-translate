@@ -351,7 +351,7 @@ func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		switch r.URL.Path {
 		case "/":
-			_, _ = w.Write([]byte(`<html><body><main><p>ROOT_UNIQUE: This root has enough static prose to be captured safely and links onward.</p><a href="/two">two</a></main></body></html>`))
+			_, _ = w.Write([]byte(`<html><body><main><p>ROOT_UNIQUE: This root has enough static prose to be captured safely and links onward.</p><a href="/two"></a></main></body></html>`))
 		case "/two":
 			_, _ = w.Write([]byte(`<html><body><main><p>TWO_UNIQUE: This second page has enough static prose to be captured safely too.</p></main></body></html>`))
 		default:
@@ -366,9 +366,13 @@ func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
 	cfg.Overrides.Workers = 1
 	cfg.Overrides.BatchSizeSet = true
 	cfg.Overrides.BatchSize = 1
-	firstProvider := &cancelAfterProvider{cancel: cancel}
-	first, err := Run(ctx, cfg, firstProvider, nil)
-	if !errors.Is(err, context.Canceled) || !first.Cancelled || firstProvider.calls != 1 {
+	firstProvider := &cancelAfterWrittenProvider{}
+	first, err := Run(ctx, cfg, firstProvider, func(event Event) {
+		if event.Phase == "translate" && event.Status == "written" && event.RelPath == "index.html" {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) || !first.Cancelled || firstProvider.calls < 1 {
 		t.Fatalf("first=%+v err=%v calls=%d", first, err, firstProvider.calls)
 	}
 	layout, err := ResolveLayout(cfg)
@@ -398,7 +402,7 @@ func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
 		t.Fatalf("second=%+v err=%v", second, err)
 	}
 	seen := secondProvider.texts()
-	if len(seen) == 0 || !containsText(seen, "TWO_UNIQUE") || containsText(seen, "ROOT_UNIQUE") {
+	if len(seen) != 1 || !containsText(seen, "TWO_UNIQUE") || containsText(seen, "ROOT_UNIQUE") {
 		t.Fatalf("resume provider inputs=%q", seen)
 	}
 	if len(second.Translation.Failed) != 0 || !fileContains(filepath.Join(cfg.OutDir, "index.html"), "中文") || !fileContains(filepath.Join(cfg.OutDir, "two", "index.html"), "中文") {
@@ -485,24 +489,22 @@ type retryProvider struct {
 }
 
 type cancelProvider struct{ cancel context.CancelFunc }
-type cancelAfterProvider struct {
-	cancel context.CancelFunc
-	calls  int
-}
+type cancelAfterWrittenProvider struct{ calls int }
 
 type recordingProvider struct {
 	mu   sync.Mutex
 	seen []string
 }
 
-func (p *cancelAfterProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+func (p *cancelAfterWrittenProvider) Translate(ctx context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
 	p.calls++
+	if p.calls > 1 {
+		<-ctx.Done()
+		return translate.BatchResult{}, ctx.Err()
+	}
 	values := map[string]string{}
 	for _, s := range segments {
-		values[s.ID] = "中文 " + s.Text
-	}
-	if p.calls == 1 {
-		p.cancel()
+		values[s.ID] = strings.ReplaceAll(s.Text, "ROOT_UNIQUE", "中文 ROOT_UNIQUE")
 	}
 	return translate.BatchResult{Translations: values, APIRequests: 1}, nil
 }
@@ -513,7 +515,8 @@ func (p *recordingProvider) Translate(_ context.Context, segments []translate.Se
 	values := make(map[string]string, len(segments))
 	for _, segment := range segments {
 		p.seen = append(p.seen, segment.Text)
-		values[segment.ID] = "中文 " + segment.Text
+		translated := strings.ReplaceAll(segment.Text, "ROOT_UNIQUE", "中文 ROOT_UNIQUE")
+		values[segment.ID] = strings.ReplaceAll(translated, "TWO_UNIQUE", "中文 TWO_UNIQUE")
 	}
 	return translate.BatchResult{Translations: values, APIRequests: 1}, nil
 }
