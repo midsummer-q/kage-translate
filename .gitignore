@@ -2,6 +2,8 @@
 /dist/
 /kage-out/
 /reports/translation-live-test/
+/gdb-mirror/
+/gdb-selected-zh-CN/
 *.out
 .DS_Store
 
