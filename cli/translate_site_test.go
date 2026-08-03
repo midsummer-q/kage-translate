@@ -94,6 +94,28 @@ func TestTranslateSiteCommandMapsResultsAndKeepsSecretPrivate(t *testing.T) {
 	}
 }
 
+func TestTranslateSiteMapsAllChangedOverrides(t *testing.T) {
+	oldGetenv, oldRun := translationGetenv, runSiteFlow
+	defer func() { translationGetenv, runSiteFlow = oldGetenv, oldRun }()
+	translationGetenv = func(string) string { return "key" }
+	var got siteflow.Config
+	runSiteFlow = func(_ context.Context, cfg siteflow.Config, _ translate.Provider, _ func(siteflow.Event)) (siteflow.Summary, error) {
+		got = cfg
+		return siteflow.Summary{}, nil
+	}
+	cmd := newTranslateSiteCmd()
+	cmd.SetArgs([]string{"https://example.test", "--scope-prefix=/private", "--max-pages=7", "--selector=#sentinel", "--workers=2", "--batch-size=3", "--browser-pages=4", "--crawl-delay=1s"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	o := got.Overrides
+	if !o.ScopePrefixSet || !o.MaxPagesSet || !o.SelectorSet || !o.WorkersSet || !o.BatchSizeSet || !o.BrowserPagesSet || !o.CrawlDelaySet {
+		t.Fatalf("overrides=%+v", o)
+	}
+}
+
 func TestRenderSiteEventProgressSnapshots(t *testing.T) {
 	cases := []struct {
 		event siteflow.Event

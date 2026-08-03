@@ -64,3 +64,23 @@ func TestRenderFailureAcceptsOnlyPublicReportPath(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalDiagnosticsRejectPathBypassesAndBoundOutput(t *testing.T) {
+	for _, value := range []string{`C:/private/file`, `x C:\\private\\file`, `prefix \\server\\share`, `prefix /home/user/file`, `a/../b`, "line\x00control", strings.Repeat("a", 80)} {
+		var out bytes.Buffer
+		renderFailure(&out, diagnostics.Failure{Message: value, Cause: value, Advice: []string{value}})
+		if strings.Contains(out.String(), value) {
+			t.Fatalf("leaked %q in %q", value, out.String())
+		}
+	}
+	var out bytes.Buffer
+	attempts, advice := make([]diagnostics.Attempt, 100), make([]string, 100)
+	for i := range attempts {
+		attempts[i] = diagnostics.Attempt{Action: "retry", Outcome: "failed", Count: i + 1}
+		advice[i] = "retry safely"
+	}
+	renderFailure(&out, diagnostics.Failure{Message: "useful message", Attempts: attempts, Advice: advice})
+	if len([]rune(out.String())) > maxTerminalRunes+1 || !strings.Contains(out.String(), "useful message") || !strings.Contains(out.String(), "retry=failed(1)") {
+		t.Fatalf("bounded output=%q", out.String())
+	}
+}

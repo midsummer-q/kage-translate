@@ -124,6 +124,19 @@ func TestFindContentRootsRejectsShortSemanticAndProfileCandidates(t *testing.T) 
 	}
 }
 
+func TestFindContentRootsRecordsOneRejectedUniqueProfileCandidate(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><article><p>short</p></article><section id="prose"><h1>Guide</h1><p>`+scopeLongText()+scopeLongText()+`</p></section></body>`)
+	_, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	if err != nil || len(decision.Candidates) == 0 || decision.Candidates[0].Rule.Kind != "article" || decision.Candidates[0].Reason != "too little visible content" {
+		t.Fatalf("decision=%+v err=%v", decision, err)
+	}
+	for _, candidate := range decision.Candidates[1:] {
+		if candidate.Rule.Kind == "article" && candidate.Reason == "profile rule has multiple visible matches" {
+			t.Fatalf("duplicate profile rejection=%+v", decision.Candidates)
+		}
+	}
+}
+
 func TestFindContentRootsIgnoresHiddenSemanticCandidate(t *testing.T) {
 	doc := parseScopeHTML(t, `<html><body><main hidden><p>`+scopeLongText()+`</p></main><section><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
 	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})

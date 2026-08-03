@@ -120,8 +120,8 @@ func TestTranslateCommandMapsResultsAndDoesNotLeakAPIKey(t *testing.T) {
 			if strings.Contains(combined, sentinel) {
 				t.Fatalf("CLI leaked API key: %s", combined)
 			}
-			if test.result.OutDir != "" && !strings.Contains(stdout.String(), "输出目录") {
-				t.Fatalf("summary missing output directory: %q", stdout.String())
+			if strings.Contains(stdout.String(), source+"-zh-CN") {
+				t.Fatalf("summary leaked absolute configured output: %q", stdout.String())
 			}
 		})
 	}
@@ -205,7 +205,7 @@ func TestTranslateCommandSuppressesInjectedPathsAndFatalError(t *testing.T) {
 			t.Fatalf("unsafe legacy output contains %q: %q", forbidden, combined)
 		}
 	}
-	if exitCode(err) != 1 || !strings.Contains(stdout.String(), source+"-zh-CN") {
+	if exitCode(err) != 1 || strings.Contains(stdout.String(), source+"-zh-CN") {
 		t.Fatalf("err=%v stdout=%q", err, stdout.String())
 	}
 }

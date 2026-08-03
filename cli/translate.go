@@ -130,6 +130,8 @@ func runTranslateCommand(cmd *cobra.Command, source string, flags *translateFlag
 func printTranslateSummary(cmd *cobra.Command, configuredOut string, report core.Report) {
 	if output := safeConfiguredOutput(configuredOut); output != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", output)
+	} else if configuredOut != "" {
+		fmt.Fprintln(cmd.OutOrStdout(), "输出目录：已配置（已省略）")
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "成功：%d  失败：%d  缓存命中：%d  API 请求：%d\n",
 		len(report.Succeeded), len(report.Failed), report.CacheHits, report.APIRequests)

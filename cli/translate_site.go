@@ -146,6 +146,8 @@ func siteFailedCount(summary siteflow.Summary) int {
 func printSiteSummary(cmd *cobra.Command, publicOut string, summary siteflow.Summary) {
 	if output := safeConfiguredOutput(publicOut); output != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", output)
+	} else if publicOut != "" {
+		fmt.Fprintln(cmd.OutOrStdout(), "输出目录：已配置（已省略）")
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "采集页面：%d  资源：%d  跳过：%d  失败：%d\n", summary.Clone.Pages, summary.Clone.Assets, summary.Clone.Skipped, summary.Clone.Failed)
 	fmt.Fprintf(cmd.OutOrStdout(), "翻译页面：%d  成功：%d  失败：%d  缓存命中：%d  API 请求：%d\n", len(summary.Translation.Selected), len(summary.Translation.Succeeded), len(summary.Translation.Failed), summary.Translation.CacheHits, summary.Translation.APIRequests)

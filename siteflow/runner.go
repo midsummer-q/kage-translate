@@ -84,6 +84,10 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 			return summary, errors.New("retry-failed requires a prior translation report")
 		}
 		if len(previous.Failed) == 0 {
+			previous.RunID = cfg.RunID
+			if saveErr := translate.SaveReport(layout.TranslatedRoot, previous); saveErr != nil {
+				return summary, saveErr
+			}
 			summary.Translation = previous
 			return finishRun(layout, summary, emit)
 		}

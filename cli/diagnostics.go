@@ -14,9 +14,20 @@ import (
 const (
 	maxTerminalValue = 240
 	maxTerminalItems = 8
+	maxTerminalRunes = 1200
 )
 
 func renderFailure(w io.Writer, failure diagnostics.Failure) {
+	var rendered strings.Builder
+	renderFailureText(&rendered, failure)
+	value := []rune(rendered.String())
+	if len(value) > maxTerminalRunes {
+		value = append(value[:maxTerminalRunes], '…')
+	}
+	_, _ = io.WriteString(w, string(value))
+}
+
+func renderFailureText(w io.Writer, failure diagnostics.Failure) {
 	stage := failureStageLabel(failure.Stage)
 	if stage == "" {
 		stage = "处理"
@@ -102,15 +113,25 @@ func structuralPreview(value string) string {
 
 func unsafeTerminalText(value string) bool {
 	lower := strings.ToLower(value)
-	if hasPrivateComponent(value) || strings.Contains(value, "../") || strings.Contains(value, `:\`) || strings.HasPrefix(value, `\\`) || strings.HasPrefix(value, "/") || strings.Contains(lower, "/home/") || strings.Contains(lower, "/users/") || strings.Contains(lower, "/tmp/") || strings.Contains(lower, "/var/") || strings.Contains(lower, "raw body") {
+	if hasPrivateComponent(value) || strings.Contains(value, `:/`) || strings.Contains(value, `:\`) || strings.Contains(value, `\\`) || strings.HasPrefix(value, "/") || strings.Contains(lower, "/home/") || strings.Contains(lower, "/users/") || strings.Contains(lower, "/tmp/") || strings.Contains(lower, "/var/") || strings.Contains(lower, "raw body") {
 		return true
+	}
+	for _, component := range strings.FieldsFunc(value, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if component == ".." {
+			return true
+		}
+	}
+	for index, character := range value {
+		if character == '/' && (index == 0 || strings.ContainsRune(" \t\r\n\"'(<[=", rune(value[index-1]))) {
+			return true
+		}
 	}
 	run := 0
 	for _, character := range value {
 		if character < 0x20 || character == 0x7f {
 			return true
 		}
-		if unicode.IsLetter(character) || unicode.IsDigit(character) {
+		if unicode.IsLetter(character) || unicode.IsDigit(character) || character == '_' || character == '-' {
 			run++
 			if run > 48 {
 				return true
@@ -261,7 +282,7 @@ func hasRetryFailedAdvice(advice []string) bool {
 }
 
 func safeConfiguredOutput(value string) string {
-	if value == "" || hasPrivateComponent(value) {
+	if value == "" || unsafeTerminalText(value) {
 		return ""
 	}
 	for _, r := range value {

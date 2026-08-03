@@ -533,8 +533,11 @@ func TestRunRetriesDeepSeekShapedFormatErrorBeforeSplitting(t *testing.T) {
 	if got := provider.sizes(); !slices.Equal(got, []int{3, 3}) {
 		t.Fatalf("same-batch recovery sizes=%v", got)
 	}
+	if err := os.Remove(metadataPath(cfg.OutDir, "state.json")); err != nil {
+		t.Fatal(err)
+	}
 	second, err := Run(context.Background(), cfg, provider, nil)
-	if err != nil || second.Report.APIRequests != 0 || len(provider.sizes()) != 2 {
+	if err != nil || second.Report.APIRequests != 0 || second.Report.CacheHits != 3 || len(provider.sizes()) != 2 {
 		t.Fatalf("second=%+v calls=%v err=%v", second.Report, provider.sizes(), err)
 	}
 }

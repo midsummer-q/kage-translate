@@ -178,7 +178,7 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 		}
 		if len(matches) == 0 {
 			profileCandidates = append(profileCandidates, CandidateDecision{Rule: cfg.ProfileRule, Reason: "profile rule has no visible match"})
-		} else {
+		} else if len(matches) > 1 {
 			for _, match := range matches {
 				visible, links, _, _ := contentStats(match)
 				profileCandidates = append(profileCandidates, CandidateDecision{Rule: cfg.ProfileRule, Reason: "profile rule has multiple visible matches", VisibleChars: visible, LinkChars: links})

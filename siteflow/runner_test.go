@@ -528,6 +528,29 @@ func TestRunRetryFailedWithCorruptReportStopsBeforeProviderWork(t *testing.T) {
 	}
 }
 
+func TestRunRetryFailedEmptyReportRefreshesRunIdentity(t *testing.T) {
+	cfg := DefaultConfig("https://example.test/", filepath.Join(t.TempDir(), "empty-report"))
+	layout, err := ResolveLayout(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureLayout(layout); err != nil {
+		t.Fatal(err)
+	}
+	if err := translate.SaveReport(layout.TranslatedRoot, translate.Report{RunID: "old-run", Selected: []string{"index.html"}, Succeeded: []string{"index.html"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RetryFailed = true
+	summary, err := Run(context.Background(), cfg, nil, nil)
+	if err != nil || summary.RunID == "old-run" || summary.Translation.RunID != summary.RunID {
+		t.Fatalf("summary=%+v err=%v", summary, err)
+	}
+	reloaded, exists, err := translate.LoadReport(layout.TranslatedRoot)
+	if err != nil || !exists || reloaded.RunID != summary.RunID {
+		t.Fatalf("report=%+v exists=%v err=%v", reloaded, exists, err)
+	}
+}
+
 func TestRunRejectsCredentialShapedExplicitRunIDBeforeProviderWork(t *testing.T) {
 	cfg := DefaultConfig("https://example.test/", filepath.Join(t.TempDir(), "run-id"))
 	cfg.RunID = "sk-secret-run-id"
@@ -547,6 +570,56 @@ func TestWorkflowSummaryUsesGeneratedRunIDAndOverrideNames(t *testing.T) {
 	}
 	if got := overrideNames(cfg.Overrides); strings.Join(got, ",") != "selector,workers" {
 		t.Fatalf("override names=%v", got)
+	}
+}
+
+func TestRunPersistsAllOverrideNamesWithoutValues(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><main><p>This page has enough ordinary prose to be captured and translated by the workflow.</p></main></body></html>`))
+	}))
+	defer server.Close()
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "overrides"))
+	cfg.HTTPClient = server.Client()
+	cfg.Overrides = Overrides{ScopePrefixSet: true, ScopePrefix: "/", MaxPagesSet: true, MaxPages: 7, SelectorSet: true, Selector: "#selector-value-sentinel", WorkersSet: true, Workers: 1, BatchSizeSet: true, BatchSize: 1, BrowserPagesSet: true, BrowserPages: 1, CrawlDelaySet: true, CrawlDelay: 0}
+	summary, err := Run(context.Background(), cfg, &workflowProvider{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"batch-size", "browser-pages", "crawl-delay", "max-pages", "scope-prefix", "selector", "workers"}
+	if strings.Join(summary.Overrides, ",") != strings.Join(want, ",") {
+		t.Fatalf("overrides=%v", summary.Overrides)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.OutDir, "reports", "summary.json"))
+	if err != nil || strings.Contains(string(data), "selector-value-sentinel") || strings.Contains(string(data), `"selector":`) {
+		t.Fatalf("summary=%q err=%v", data, err)
+	}
+}
+
+func TestRunPropagatesGeneratedRunIDToPublicFailureArtifacts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><main><p>BAD workflow prose remains long enough for strict content selection in this run.</p></main></body></html>`))
+	}))
+	defer server.Close()
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "run-id-failure"))
+	cfg.HTTPClient = server.Client()
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
+	summary, err := Run(context.Background(), cfg, &retryProvider{failBad: true}, nil)
+	if err != nil || summary.RunID == "" || summary.Translation.RunID != summary.RunID || len(summary.Translation.Failures) != 1 {
+		t.Fatalf("summary=%+v err=%v", summary, err)
+	}
+	detail := summary.Translation.Failures[0].Detail
+	if detail.RunID != summary.RunID || diagnostics.PublicReportReference(detail.PublicReportPath) == "" {
+		t.Fatalf("detail=%+v", detail)
+	}
+	public, readErr := os.ReadFile(filepath.Join(cfg.OutDir, filepath.FromSlash(detail.PublicReportPath)))
+	if readErr != nil || !strings.Contains(string(public), summary.RunID) {
+		t.Fatalf("public=%q err=%v", public, readErr)
+	}
+	stored, exists, loadErr := translate.LoadReport(filepath.Join(cfg.OutDir, ".kage", "translated"))
+	if loadErr != nil || !exists || stored.RunID != summary.RunID {
+		t.Fatalf("report=%+v exists=%v err=%v", stored, exists, loadErr)
 	}
 }
 
