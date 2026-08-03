@@ -51,6 +51,38 @@ go build -o bin/kage ./cmd/kage
 
 The executable is still named `kage` because this project retains the original command surface.
 
+## One-command site translation
+
+`translate-site` captures, translates, and publishes one public offline mirror
+in a single resumable command. It automatically keeps the crawl in scope,
+starts HTTP-first, falls back to browser rendering when a page needs it, and
+shrinks an invalid translation batch before retrying it.
+
+```powershell
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
+  "", (Read-Host "请输入 DeepSeek API Key" -AsSecureString)
+).Password
+
+.\bin\kage.exe translate-site `
+  "https://cmake.org/cmake/help/latest/guide/tutorial/index.html" `
+  --out ".\cmake-tutorial-zh"
+```
+
+The public files are in `--out`; capture source, translated staging data,
+profiles, caches, and full provider responses stay private in `--out/.kage/`.
+`serve` and `pack` exclude that private directory, while public
+`reports/errors/` is intentionally retained for shareable, redacted failures.
+Run the same command to resume. Use `--retry-failed` to retry only previous
+failures. Terminal errors name the safe page path, stage, code/subcode, HTTP
+status, retry count, and public report path, never a key, raw response, or
+private diagnostic path.
+
+Advanced overrides are `--scope-prefix`, `--max-pages`, `--selector`,
+`--workers`, `--batch-size`, `--browser-pages`, and `--crawl-delay`; defaults
+adapt to the site, so set them only when you need a bound or a known content
+selector. The command respects robots rules and crawl waits, does not bypass
+access controls, and does not produce cost or workload estimates.
+
 ## Quick start
 
 The following PowerShell workflow clones a documentation site, asks for the API key without echoing it, translates the mirror to Simplified Chinese, and starts a local preview server:
@@ -74,6 +106,7 @@ Remove-Item Env:DEEPSEEK_API_KEY
 | --- | --- |
 | `kage clone <url>` | Render and save a browsable, script-free website mirror. |
 | `kage translate <mirror-dir>` | Translate an existing mirror into a separate output directory. |
+| `kage translate-site <url>` | Capture, translate, and publish a separate Chinese static site. |
 | `kage serve [dir]` | Preview a mirror with a local HTTP server. |
 | `kage pack <mirror-dir>` | Pack a mirror into a ZIM archive or self-contained viewer. |
 | `kage open <file.zim>` | Serve a packed ZIM archive for offline reading. |

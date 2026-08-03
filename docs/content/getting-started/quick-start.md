@@ -7,6 +7,24 @@ weight: 30
 This walks the core loop: clone a small site, look at what landed on disk, and
 serve it back so links and assets resolve the way they would on a real host.
 
+## Translate a site in one command
+
+For a Chinese documentation mirror, use `translate-site`. It captures the
+allowed site area, prefers HTTP and falls back to browser rendering when needed,
+then translates and publishes only public files. Prompt for the API key instead
+of placing one in shell history:
+
+```powershell
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
+  "", (Read-Host "请输入 DeepSeek API Key" -AsSecureString)
+).Password
+.\bin\kage.exe translate-site "https://cmake.org/cmake/help/latest/guide/tutorial/index.html" --out ".\cmake-tutorial-zh"
+```
+
+Run the same command to resume, or add `--retry-failed` to retry only final
+failures. See the [CLI reference](/reference/cli/) for bounded crawl, selector,
+and concurrency overrides.
+
 ## 1. Clone a site
 
 ```bash

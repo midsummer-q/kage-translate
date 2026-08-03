@@ -158,10 +158,22 @@ func buildWriter(mirrorDir string, opts ZIMOptions) (*zim.Writer, *clusterCache,
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if p == mirrorDir {
 			return nil
 		}
 		rel := slashRel(mirrorDir, p)
+		if privateMirrorEntry(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 && privateMirrorAlias(mirrorDir, p) {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
 		if rel == skip {
 			return nil
 		}
@@ -214,6 +226,54 @@ func buildWriter(mirrorDir string, opts ZIMOptions) (*zim.Writer, *clusterCache,
 		w.AddMetadataBytes("Illustrator_48x48@1", "image/png", png)
 	}
 	return w, cache, nil
+}
+
+// privateMirrorEntry identifies the workflow's non-publishable top-level
+// directory. It is deliberately case-insensitive so a copied .KAGE tree is no
+// less private on case-sensitive filesystems. _kage stays packable because
+// legacy mirrors store their localized assets there.
+func privateMirrorEntry(rel string) bool {
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "." || strings.HasPrefix(clean, "../") {
+		return false
+	}
+	first := strings.SplitN(clean, "/", 2)[0]
+	return strings.EqualFold(first, ".kage")
+}
+
+// privateMirrorAlias prevents a regular-looking symlink from importing a
+// private diagnostic or capture file into an archive under a public name.
+func privateMirrorAlias(mirrorDir, path string) bool {
+	root, err := filepath.EvalSymlinks(mirrorDir)
+	if err != nil {
+		return false
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Name(), ".kage") {
+			continue
+		}
+		privateRoot, err := filepath.EvalSymlinks(filepath.Join(root, entry.Name()))
+		if err == nil && pathInsidePrivate(target, privateRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathInsidePrivate(target, root string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // pickMainPage chooses the archive's entry point: the root index if present,

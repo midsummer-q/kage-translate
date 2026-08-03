@@ -2,6 +2,7 @@
 /dist/
 /kage-out/
 /reports/translation-live-test/
+/reports/adaptive-site-translation/
 /gdb-mirror/
 /gdb-selected-zh-CN/
 *.out

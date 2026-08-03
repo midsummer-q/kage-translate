@@ -51,6 +51,24 @@ go build -o bin/kage ./cmd/kage
 
 本项目保留了原有命令接口，因此可执行文件仍然叫作 `kage`。
 
+## 一条命令翻译网站
+
+`translate-site` 会自动采集、翻译并发布一个可离线浏览的公开镜像。它自动限制采集范围，优先使用 HTTP；页面需要渲染时回退到浏览器；模型返回格式不合格时会缩小批次后重试。
+
+```powershell
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
+  "", (Read-Host "请输入 DeepSeek API Key" -AsSecureString)
+).Password
+
+.\bin\kage.exe translate-site `
+  "https://cmake.org/cmake/help/latest/guide/tutorial/index.html" `
+  --out ".\cmake-tutorial-zh"
+```
+
+`--out` 下的文件是可发布内容；源镜像、翻译暂存区、站点配置、缓存和完整模型响应只保存在 `--out/.kage/` 私有目录。`serve` 与 `pack` 不会提供或打包该目录；`reports/errors/` 是刻意保留的公开、脱敏失败报告。用相同命令可断点继续；`--retry-failed` 只重试上次失败页面。终端只显示安全的页面路径、阶段、代码/子代码、HTTP 状态、重试次数和公开报告路径，不显示 Key、完整响应或私有诊断路径。
+
+高级覆盖参数为 `--scope-prefix`、`--max-pages`、`--selector`、`--workers`、`--batch-size`、`--browser-pages` 与 `--crawl-delay`；默认值会适配网站，只在需要设定边界或已知正文选择器时覆盖。命令遵守 robots 规则和等待时间，不绕过访问控制，也不会生成费用或工作负载估算。
+
 ## 快速开始
 
 下面的 PowerShell 示例会抓取一个文档网站，通过隐藏输入读取 API Key，将镜像翻译成简体中文，然后启动本地预览服务器：
@@ -74,6 +92,7 @@ Remove-Item Env:DEEPSEEK_API_KEY
 | --- | --- |
 | `kage clone <url>` | 渲染网站并保存为可浏览、无脚本的离线镜像。 |
 | `kage translate <mirror-dir>` | 翻译已有镜像，并写入独立的输出目录。 |
+| `kage translate-site <url>` | 采集、翻译并发布独立的中文静态站点。 |
 | `kage serve [dir]` | 通过本地 HTTP 服务器预览镜像。 |
 | `kage pack <mirror-dir>` | 将镜像打包成 ZIM 文件或独立查看器。 |
 | `kage open <file.zim>` | 提供打包后的 ZIM 文件供离线阅读。 |

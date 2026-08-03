@@ -80,11 +80,60 @@ kage serve [dir] [flags]
 ```
 
 Runs a local static file server over a cloned folder. With no `dir`, serves the
-current directory.
+current directory. A top-level `.kage` workflow directory (including case
+variants and symlink aliases) is never served; legacy `_kage` localized assets
+remain available.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `-a, --addr` | `127.0.0.1:8800` | Address to listen on |
+
+## kage translate-site
+
+```
+kage translate-site <url> [flags]
+```
+
+Captures an in-scope site, uses HTTP first with browser fallback where needed,
+translates selected content, and publishes a standalone public mirror. It
+respects `robots.txt` and any resulting crawl delay; it does not bypass access
+controls and makes no cost or workload estimates.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-o, --out` | `<host>-zh-CN` | Public output directory |
+| `--to` | `zh-CN` | Target language |
+| `--model` | `deepseek-chat` | DeepSeek model name |
+| `--glossary` | empty | JSON or YAML terminology glossary |
+| `--retry-failed` | `false` | Retry only pages that failed in the previous run |
+| `--scope-prefix` | empty | Advanced: path prefix to crawl |
+| `--max-pages` | `0` | Advanced: maximum pages; `0` is unbounded |
+| `--selector` | empty | Advanced: main-content CSS selector |
+| `--workers` | adaptive | Advanced: capture/translation worker count |
+| `--batch-size` | adaptive | Advanced: text fragments per model request |
+| `--browser-pages` | adaptive | Advanced: browser page-pool size |
+| `--crawl-delay` | robots rule | Advanced: delay between page starts |
+
+The command phases are capture, translation, publish, and complete. It reports
+browser fallback, crawl waits, batch shrinking, current-page skips, completed,
+cancelled, and final failures. A model-format failure uses code
+`model_response_format_invalid` with a format subcode such as
+`json_syntax_error`, `not_json`, or `protected_marker_mismatch`; the command retries and
+shrinks batches when safe. A changed or invalid site profile is ignored and
+relearned rather than being applied to a different page shape.
+
+Output layout: `.kage/source/`, `.kage/translated/`, `.kage/diagnostics/`, the
+profile, cache, and complete provider responses are local/private; public
+content is at the output root. `reports/summary.json` and redacted
+`reports/errors/` are public. `serve` and `pack` exclude `.kage` (case
+insensitively, including aliases), but packing retains legacy `_kage` assets.
+
+Exit code `0` means all selected pages completed, `1` is a fatal argument,
+credential, state, or filesystem error, `2` is a completed run with partial
+failures, and `130` means Ctrl-C cancelled a resumable run. Detailed terminal
+errors expose only the safe URL/path, phase, code/subcode, status, response
+length, retry count, advice, and public report path. Raw provider bodies and
+private diagnostics stay local and are never printed or packed.
 
 ## kage pack
 

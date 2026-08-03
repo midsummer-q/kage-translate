@@ -4,6 +4,38 @@
 
 翻译后的目录仍然是普通 Kage 镜像，可以继续使用 `serve`、`pack` 和 `open`。
 
+## 一条命令：采集并翻译公开站点
+
+`kage translate-site <网址>` 不需要先运行 `clone`；它按阶段完成 **采集**、**翻译**、**发布** 和 **完成**。自动策略会保持站内范围，优先 HTTP，必要时回退浏览器，遵守 `robots.txt` 和 `Crawl-delay` 等待；它不绕过访问控制，也不计算费用、Token、价格或工作负载。
+
+```powershell
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
+  "", (Read-Host "请输入 DeepSeek API Key" -AsSecureString)
+).Password
+
+.\bin\kage.exe translate-site `
+  "https://cmake.org/cmake/help/latest/guide/tutorial/index.html" `
+  --out ".\cmake-tutorial-zh"
+```
+
+默认目标语言是 `zh-CN`，默认模型是 `deepseek-chat`。高级覆盖参数是 `--scope-prefix`、`--max-pages`、`--selector`、`--workers`、`--batch-size`、`--browser-pages` 和 `--crawl-delay`；只在需要限定范围、正文选择器或并发边界时指定。`--to`、`--model` 与 `--glossary` 分别覆盖语言、模型和术语表。
+
+公开根目录是 `--out`；以下内容只在本机私有目录，不会被 `serve` 提供或被 `pack` 打包（大小写变体和符号链接别名也一样）：
+
+```text
+<out>/.kage/source/       原始采集镜像
+<out>/.kage/translated/   翻译暂存、状态和缓存
+<out>/.kage/diagnostics/  完整模型响应和内部诊断
+```
+
+公开的 `reports/summary.json` 与脱敏的 `reports/errors/` 则有意保留，可随站点打包。历史镜像的 `_kage` 本地资源仍是公开资源；不要把它与新的私有 `.kage` 混淆。
+
+中断后运行相同命令可继续。`--retry-failed` 只重新处理上次最终失败页面。站点 profile 只在主机和页面结构仍匹配时复用；失效、缺失或不合法的 profile 会自动忽略并重新学习，避免把旧正文选择应用于新的页面形状。
+
+终端显示浏览器回退、robots 等待、批次缩小、跳过最新页面、完成/取消与最终失败。模型格式失败使用 `model_response_format_invalid` 和格式子代码（例如 `json_syntax_error`、`not_json`、`protected_marker_mismatch`）；安全时会缩小批次并重试。详细错误只显示安全 URL/相对路径、阶段、代码/子代码、HTTP 状态、响应长度、重试次数、建议及公开报告路径；永不打印 API Key、完整响应或私有诊断路径。
+
+退出码为：`0` 全部完成；`1` 参数、凭据、状态或文件系统致命错误；`2` 命令完成但有部分页面失败；`130` Ctrl-C 取消且断点已保存。
+
 ## 1. 准备工作
 
 需要：

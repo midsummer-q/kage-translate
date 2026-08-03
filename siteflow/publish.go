@@ -35,9 +35,8 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 			return fmt.Errorf("translated staging contained an unsafe path")
 		}
 		relSlash := filepath.ToSlash(rel)
-		first := strings.SplitN(relSlash, "/", 2)[0]
 		if entry.IsDir() {
-			if excludedPublicTopLevel(first) {
+			if excludedPublicDirectory(relSlash) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -46,7 +45,7 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		if err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("translated staging contained a non-regular file")
 		}
-		if excludedPublicTopLevel(first) || failed[relSlash] {
+		if excludedPublicPath(relSlash) || failed[relSlash] {
 			return nil
 		}
 		return atomicCopy(path, filepath.Join(publicRoot, rel))
@@ -75,8 +74,29 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 	return nil
 }
 
-func excludedPublicTopLevel(name string) bool {
-	return strings.EqualFold(name, ".kage") || strings.EqualFold(name, "_kage") || strings.EqualFold(name, "reports")
+func excludedPublicPath(rel string) bool {
+	if excludedPublicDirectory(rel) {
+		return true
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	// Clone assets have a host directory below _kage. A loose file immediately
+	// below that reserved root is not a valid localized asset and stays private.
+	return len(parts) < 3 && len(parts) > 0 && strings.EqualFold(parts[0], "_kage")
+}
+
+func excludedPublicDirectory(rel string) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) == 0 {
+		return true
+	}
+	if strings.EqualFold(parts[0], ".kage") || strings.EqualFold(parts[0], "reports") {
+		return true
+	}
+	// A normal cloned mirror has public localized assets at
+	// _kage/<host>/..., while the translator's private state lives at
+	// _kage/translate/. Keep the former and remove the latter. A loose file at
+	// _kage's root is not a clone asset and remains private.
+	return strings.EqualFold(parts[0], "_kage") && len(parts) > 1 && strings.EqualFold(parts[1], "translate")
 }
 
 func ensureExistingRealDir(path string) error {

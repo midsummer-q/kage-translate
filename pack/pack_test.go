@@ -119,6 +119,60 @@ func TestBuildZIMRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBuildZIMExcludesPrivateKageDirectoryButKeepsLegacyAssets(t *testing.T) {
+	host := writeMirror(t)
+	private := filepath.Join(host, ".KAGE", "diagnostics", "response.json")
+	if err := os.MkdirAll(filepath.Dir(private), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(private, []byte(`{"raw":"private provider response"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	publicReport := filepath.Join(host, "reports", "errors", "example.json")
+	if err := os.MkdirAll(filepath.Dir(publicReport), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(publicReport, []byte(`{"safe":"redacted"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(t.TempDir(), "private-filtered.zim")
+	if _, _, err := BuildZIM(host, ZIMOptions{Out: out, Date: "2026-08-03"}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := zim.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	if _, err := reader.Get(zim.NamespaceContent, ".KAGE/diagnostics/response.json"); err == nil {
+		t.Fatal("private .kage diagnostic was packed")
+	}
+	if _, err := reader.Get(zim.NamespaceContent, "_kage/example.com/x/logo.png"); err != nil {
+		t.Fatalf("legacy _kage asset was excluded: %v", err)
+	}
+	if _, err := reader.Get(zim.NamespaceContent, "reports/errors/example.json"); err != nil {
+		t.Fatalf("public redacted error report was excluded: %v", err)
+	}
+	alias := filepath.Join(host, "private-response.json")
+	if err := os.Symlink(private, alias); err == nil {
+		out = filepath.Join(t.TempDir(), "private-alias-filtered.zim")
+		if _, _, err := BuildZIM(host, ZIMOptions{Out: out, Date: "2026-08-03"}); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := zim.Open(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Close() }()
+		if _, err := reader.Get(zim.NamespaceContent, "private-response.json"); err == nil {
+			t.Fatal("symlink alias to private diagnostic was packed")
+		}
+	} else {
+		t.Logf("symlink alias check skipped: %v", err)
+	}
+}
+
 func TestBuildZIMDeterministic(t *testing.T) {
 	host := writeMirror(t)
 	dir := t.TempDir()
