@@ -42,10 +42,10 @@ type Summary struct {
 
 // CloneSummary is the public, path-free accounting projection of clone.Result.
 type CloneSummary struct {
-	Pages   int64 `json:"pages"`
-	Assets  int64 `json:"assets"`
-	Skipped int64 `json:"skipped"`
-	Failed  int   `json:"failed"`
+	Pages   int `json:"pages"`
+	Assets  int `json:"assets"`
+	Skipped int `json:"skipped"`
+	Failed  int `json:"failed"`
 }
 
 type workflowMarker struct {
@@ -328,7 +328,18 @@ func summaryFailures(seed *url.URL, cfg clone.Config, cloneResult clone.Result, 
 }
 
 func publicCloneSummary(seed *url.URL, cfg clone.Config, result clone.Result) CloneSummary {
-	return CloneSummary{Pages: result.Pages, Assets: result.Assets, Skipped: result.Skipped, Failed: len(cloneFailurePaths(seed, cfg, result))}
+	return CloneSummary{Pages: counterInt(result.Pages), Assets: counterInt(result.Assets), Skipped: counterInt(result.Skipped), Failed: len(cloneFailurePaths(seed, cfg, result))}
+}
+
+func counterInt(value int64) int {
+	max := int64(^uint(0) >> 1)
+	if value > max {
+		return int(max)
+	}
+	if value < 0 {
+		return 0
+	}
+	return int(value)
 }
 func failureKey(f diagnostics.Failure) string {
 	return strings.Join([]string{f.RelPath, f.URL, string(f.Stage), f.Code, f.Subcode}, "\x00")

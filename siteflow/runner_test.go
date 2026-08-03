@@ -2,6 +2,7 @@ package siteflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/tamnd/kage/browser"
 	"github.com/tamnd/kage/clone"
+	"github.com/tamnd/kage/diagnostics"
 	"github.com/tamnd/kage/translate"
 	"github.com/tamnd/kage/urlx"
 )
@@ -97,9 +99,7 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(summaryJSON), "page_paths") || strings.Contains(string(summaryJSON), "PagePaths") || !strings.Contains(string(summaryJSON), `"clone": {`) || !strings.Contains(string(summaryJSON), `"failed": 0`) {
-		t.Fatalf("clone summary schema=%s", summaryJSON)
-	}
+	assertPublicSummarySchema(t, summaryJSON)
 	for _, private := range []string{layout.SourceRoot, layout.TranslatedRoot, layout.DiagnosticsRoot, `"out_dir": "` + layout.SourceRoot} {
 		if strings.Contains(string(summaryJSON), private) {
 			t.Fatalf("public summary leaked %q: %s", private, summaryJSON)
@@ -263,6 +263,97 @@ func TestPublishMirrorRemovesOnlyVerifiedInScopeCaptureFailure(t *testing.T) {
 	}
 }
 
+func TestSummaryFailuresAreSortedDeduplicatedAndByteStable(t *testing.T) {
+	seed, _ := urlx.ParseSeed("https://example.test/")
+	cfg := clone.DefaultConfig()
+	cloneResult := clone.Result{Failures: []clone.Failure{{Kind: "page", URL: "https://example.test/b", Detail: diagnostics.Failure{Stage: diagnostics.StageRender, Code: "z"}}, {Kind: "page", URL: "https://example.test/a", Detail: diagnostics.Failure{Stage: diagnostics.StageRender, Code: "a"}}, {Kind: "page", URL: "https://example.test/a", Detail: diagnostics.Failure{Stage: diagnostics.StageRender, Code: "a"}}}}
+	report := translate.Report{Failures: []translate.PageFailure{{RelPath: "a/index.html", Detail: diagnostics.Failure{RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "b"}}, {RelPath: "a/index.html", Detail: diagnostics.Failure{RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "b"}}}}
+	first, second := summaryFailures(seed, cfg, cloneResult, report), summaryFailures(seed, cfg, cloneResult, report)
+	a, _ := json.Marshal(Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: first})
+	b, _ := json.Marshal(Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: second})
+	if string(a) != string(b) || len(first) != 3 || failureKey(first[0]) > failureKey(first[1]) {
+		t.Fatalf("failures=%+v bytes=%s/%s", first, a, b)
+	}
+}
+
+func assertPublicSummarySchema(t *testing.T, data []byte) {
+	t.Helper()
+	var value map[string]any
+	if err := json.Unmarshal(data, &value); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"schema_version": true, "run_id": true, "url": true, "out_dir": true, "clone": true, "translation": true, "cancelled": true}
+	for key := range value {
+		if !want[key] && key != "failures" {
+			t.Fatalf("unexpected summary key %q", key)
+		}
+	}
+	for key := range want {
+		if _, ok := value[key]; !ok {
+			t.Fatalf("missing summary key %q", key)
+		}
+	}
+	cloneMap, ok := value["clone"].(map[string]any)
+	if !ok {
+		t.Fatal("clone not object")
+	}
+	for key := range cloneMap {
+		if key != "pages" && key != "assets" && key != "skipped" && key != "failed" {
+			t.Fatalf("unexpected clone key %q", key)
+		}
+	}
+	if len(cloneMap) != 4 {
+		t.Fatalf("clone=%v", cloneMap)
+	}
+}
+
+func TestGitignoreRejectsMalformedExactSentinels(t *testing.T) {
+	for _, data := range []string{"# >>> kage private workflow >>>\n/.kage/\n", "# <<< kage private workflow <<<\n", "# <<< kage private workflow <<<\n/.kage/\n# >>> kage private workflow >>>\n", "# >>> kage private workflow >>>\nwrong\n# <<< kage private workflow <<<\n", "# >>> kage private workflow >>>\n/.kage/\n# <<< kage private workflow <<<\n# >>> kage private workflow >>>\n/.kage/\n# <<< kage private workflow <<<\n"} {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := updateGitignore(root); err == nil {
+			t.Fatalf("accepted malformed %q", data)
+		}
+	}
+}
+
+func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`<html><body><main><p>This root has enough static prose to be captured safely and links onward.</p><a href="/two">two</a></main></body></html>`))
+		case "/two":
+			_, _ = w.Write([]byte(`<html><body><main><p>This second page has enough static prose to be captured safely too.</p></main></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "resume-cancel"))
+	cfg.HTTPClient = server.Client()
+	cfg.Overrides.WorkersSet = true
+	cfg.Overrides.Workers = 1
+	cfg.Overrides.BatchSizeSet = true
+	cfg.Overrides.BatchSize = 1
+	firstProvider := &cancelAfterProvider{cancel: cancel}
+	first, err := Run(ctx, cfg, firstProvider, nil)
+	if !errors.Is(err, context.Canceled) || !first.Cancelled || firstProvider.calls < 1 {
+		t.Fatalf("first=%+v err=%v calls=%d", first, err, firstProvider.calls)
+	}
+	secondProvider := &workflowProvider{}
+	second, err := Run(context.Background(), cfg, secondProvider, nil)
+	if err != nil || second.Cancelled || second.Translation.Cancelled {
+		t.Fatalf("second=%+v err=%v", second, err)
+	}
+	if secondProvider.calls == 0 {
+		t.Fatal("resume did not finish remaining work")
+	}
+}
+
 func TestRunRetryFailedTranslatesOnlyPreviouslyFailedPath(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -342,6 +433,22 @@ type retryProvider struct {
 }
 
 type cancelProvider struct{ cancel context.CancelFunc }
+type cancelAfterProvider struct {
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (p *cancelAfterProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+	p.calls++
+	values := map[string]string{}
+	for _, s := range segments {
+		values[s.ID] = s.Text
+	}
+	if p.calls == 1 {
+		p.cancel()
+	}
+	return translate.BatchResult{Translations: values, APIRequests: 1}, nil
+}
 
 func (p cancelProvider) Translate(ctx context.Context, _ []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
 	p.cancel()
