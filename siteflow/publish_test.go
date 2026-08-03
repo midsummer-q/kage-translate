@@ -108,3 +108,20 @@ func TestPublishFaultStagesRecoverOrLeaveNoDurableJournal(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishManifestSchema1MigratesWithCurrentHashes(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".kage"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(publishManifestPath(root), []byte(`{"schema_version":1,"files":["index.html"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := loadPublishManifest(root)
+	if err != nil || manifest.SchemaVersion != 2 || len(manifest.Files) != 1 || manifest.Files[0].Hash == "" {
+		t.Fatalf("manifest=%+v err=%v", manifest, err)
+	}
+}

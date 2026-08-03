@@ -1,6 +1,7 @@
 package siteflow
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,28 @@ type outputLock struct {
 // lock is deliberately never auto-broken: a leftover lock is ambiguous and
 // requires an explicit operator recovery after inspecting the prior process.
 func acquireOutputLock(root string) (*outputLock, error) {
-	path := root + ".kage.lock"
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("workflow output lock could not be acquired")
+	}
+	ancestor := abs
+	for {
+		if info, statErr := os.Lstat(ancestor); statErr == nil {
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("workflow output lock could not be acquired")
+			}
+			break
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("workflow output lock could not be acquired")
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return nil, fmt.Errorf("workflow output lock could not be acquired")
+		}
+		ancestor = parent
+	}
+	sum := sha256.Sum256([]byte(abs))
+	path := filepath.Join(ancestor, ".kage-lock-"+fmt.Sprintf("%x", sum[:8]))
 	if err := os.Mkdir(path, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("workflow output is locked; inspect the prior run and remove the stale lock: %s", path)
@@ -42,6 +64,9 @@ func (l *outputLock) Close() error {
 }
 
 func readWorkspaceMarker(path string) (workflowMarker, error) {
+	if info, statErr := os.Lstat(path); statErr == nil && (info.Size() > maxWorkspaceStateBytes || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
+		return workflowMarker{}, fmt.Errorf("workflow identity is invalid")
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return workflowMarker{}, err

@@ -19,6 +19,8 @@ type publishManifest struct {
 	Files         []managedFile `json:"files"`
 }
 
+const maxPublishStateBytes = 64 << 20
+
 type managedFile struct {
 	Path string `json:"path"`
 	Hash string `json:"hash"`
@@ -165,7 +167,7 @@ func applyPublishJournal(root string, journal publishJournal) error {
 		if hash, err := fileHash(source); err != nil || hash != item.Hash {
 			return fmt.Errorf("publish transaction is invalid")
 		}
-		if err := atomicCopy(source, filepath.Join(root, filepath.FromSlash(item.Path))); err != nil {
+		if err := privateAtomicReplace(source, filepath.Join(root, filepath.FromSlash(item.Path)), txRoot); err != nil {
 			return err
 		}
 	}
@@ -197,6 +199,36 @@ func applyPublishJournal(root string, journal publishJournal) error {
 	}
 	if err := os.RemoveAll(txRoot); err != nil {
 		return fmt.Errorf("publish transaction cleanup failed")
+	}
+	return nil
+}
+
+// privateAtomicReplace never stages a temporary file under the public root.
+// The prepared master remains intact, so an interrupted apply can be retried.
+func privateAtomicReplace(source, destination, txRoot string) error {
+	if err := ensureRealDir(filepath.Join(txRoot, "apply"), 0o700); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Join(txRoot, "apply"), "replace-*.tmp")
+	if err != nil {
+		return fmt.Errorf("publish transaction could not be staged")
+	}
+	name := temp.Name()
+	defer os.Remove(name)
+	input, err := os.Open(source)
+	if err != nil {
+		return fmt.Errorf("publish transaction source is unsafe")
+	}
+	defer input.Close()
+	if _, err := io.Copy(temp, input); err != nil || temp.Sync() != nil || temp.Close() != nil {
+		_ = temp.Close()
+		return fmt.Errorf("publish transaction could not be staged")
+	}
+	if err := ensureRealDir(filepath.Dir(destination), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(name, destination); err != nil {
+		return fmt.Errorf("publish transaction could not be applied")
 	}
 	return nil
 }
@@ -244,15 +276,34 @@ func publishManifestPath(root string) string {
 }
 
 func loadPublishManifest(root string) (publishManifest, error) {
-	data, err := readBoundedState(publishManifestPath(root))
+	data, err := readBoundedState(publishManifestPath(root), maxPublishStateBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return publishManifest{}, nil
 	}
 	if err != nil {
 		return publishManifest{}, fmt.Errorf("published manifest could not be read")
 	}
-	var manifest publishManifest
-	if decodeStrict(data, &manifest) != nil || manifest.SchemaVersion != 2 || len(manifest.Files) > 100000 {
+	var raw struct {
+		SchemaVersion int             `json:"schema_version"`
+		Files         json.RawMessage `json:"files"`
+	}
+	if decodeStrict(data, &raw) != nil || (raw.SchemaVersion != 1 && raw.SchemaVersion != 2) {
+		return publishManifest{}, fmt.Errorf("published manifest is invalid")
+	}
+	manifest := publishManifest{SchemaVersion: 2}
+	if raw.SchemaVersion == 1 {
+		var paths []string
+		if json.Unmarshal(raw.Files, &paths) != nil || len(paths) > 100000 {
+			return publishManifest{}, fmt.Errorf("published manifest is invalid")
+		}
+		for _, path := range paths {
+			hash, hashErr := fileHash(filepath.Join(root, filepath.FromSlash(path)))
+			if hashErr != nil {
+				return publishManifest{}, fmt.Errorf("published manifest is invalid")
+			}
+			manifest.Files = append(manifest.Files, managedFile{Path: path, Hash: hash})
+		}
+	} else if json.Unmarshal(raw.Files, &manifest.Files) != nil || len(manifest.Files) > 100000 {
 		return publishManifest{}, fmt.Errorf("published manifest is invalid")
 	}
 	seen := map[string]bool{}
@@ -270,11 +321,14 @@ func savePublishManifest(root string, manifest publishManifest) error {
 	if err != nil {
 		return err
 	}
+	if len(data) > maxPublishStateBytes {
+		return fmt.Errorf("published manifest is too large")
+	}
 	return atomicWrite(publishManifestPath(root), append(data, '\n'))
 }
 
 func loadPublishJournal(root string) (publishJournal, bool, error) {
-	data, err := readBoundedState(publishJournalPath(root))
+	data, err := readBoundedState(publishJournalPath(root), maxPublishStateBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return publishJournal{}, false, nil
 	}
@@ -303,17 +357,20 @@ func savePublishJournal(root string, journal publishJournal) error {
 	if err != nil {
 		return err
 	}
+	if len(data) > maxPublishStateBytes {
+		return fmt.Errorf("published journal is too large")
+	}
 	return atomicWrite(publishJournalPath(root), append(data, '\n'))
 }
 
-func readBoundedState(path string) ([]byte, error) {
+func readBoundedState(path string, limit int64) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxWorkspaceStateBytes+1))
-	if err != nil || len(data) > maxWorkspaceStateBytes {
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
 		return nil, fmt.Errorf("state is invalid")
 	}
 	return data, nil
