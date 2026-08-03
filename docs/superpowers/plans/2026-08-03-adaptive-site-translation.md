@@ -703,6 +703,8 @@ git commit -m "feat: persist validated site content profiles"
 - Create: `siteflow/publish.go`
 - Create: `siteflow/runner.go`
 - Create: `siteflow/runner_test.go`
+- Modify: `diagnostics/store.go`
+- Modify: `diagnostics/store_test.go`
 
 **Interfaces:**
 - Consumes: adaptive `clone`, adaptive `translate`, profiles, and diagnostic storage.
@@ -742,12 +744,19 @@ type Event struct {
     Failure *diagnostics.Failure
 }
 
+type CloneSummary struct {
+    Pages   int `json:"pages"`
+    Assets  int `json:"assets"`
+    Skipped int `json:"skipped"`
+    Failed  int `json:"failed"`
+}
+
 type Summary struct {
     SchemaVersion int                   `json:"schema_version"`
     RunID         string                `json:"run_id"`
     URL           string                `json:"url"`
     OutDir        string                `json:"out_dir"`
-    Clone         clone.Result          `json:"clone"`
+    Clone         CloneSummary          `json:"clone"`
     Translation   translate.Report      `json:"translation"`
     Failures      []diagnostics.Failure `json:"failures,omitempty"`
     Cancelled     bool                  `json:"cancelled"`
@@ -828,7 +837,7 @@ Save `reports/summary.json` atomically with schema version 1. Include actual cou
 - [ ] **Step 9: Commit the one-command workflow**
 
 ```powershell
-git add siteflow/config.go siteflow/layout.go siteflow/publish.go siteflow/runner.go siteflow/runner_test.go
+git add siteflow/config.go siteflow/layout.go siteflow/publish.go siteflow/runner.go siteflow/runner_test.go diagnostics/store.go diagnostics/store_test.go
 git commit -m "feat: coordinate adaptive site translation"
 ```
 
