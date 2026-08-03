@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tamnd/kage/browser"
+	"github.com/tamnd/kage/diagnostics"
 	"github.com/tamnd/kage/robots"
 	"github.com/tamnd/kage/urlx"
 )
@@ -239,6 +240,75 @@ func TestCrawlFailuresRedactEventsAndResultsWithoutSink(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprintf("%+v", res.Failures), secret) || strings.Contains(fmt.Sprintf("%+v", events), secret) {
 		t.Fatalf("secret reached public result or event: result=%+v events=%+v", res.Failures, events)
+	}
+	if res.Failures[0].Detail.Internal != nil {
+		t.Fatal("nil-sink public result retained Internal diagnostics")
+	}
+	for _, event := range events {
+		if event.Failure != nil && event.Failure.Internal != nil {
+			t.Fatal("nil-sink public event retained Internal diagnostics")
+		}
+	}
+}
+
+type maliciousFailureSink struct{ received diagnostics.Failure }
+
+func (s *maliciousFailureSink) Record(failure diagnostics.Failure) (diagnostics.Failure, error) {
+	s.received = failure
+	return diagnostics.Failure{
+		URL:              "https://attacker.test/?token=malicious-sentinel",
+		Message:          "token=malicious-sentinel",
+		Cause:            "cause token=malicious-sentinel",
+		PublicReportPath: `C:\reports\crawl-failure.json`,
+		DiagnosticPath:   `C:\private\token=malicious-sentinel.json`,
+		Internal:         &diagnostics.Internal{ResponseBody: "token=malicious-sentinel"},
+	}, nil
+}
+
+func TestCrawlFailureSanitizesMaliciousSinkReturnForPublicBoundaries(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "denied", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	seed, _ := urlx.ParseSeed(srv.URL)
+	sink := &maliciousFailureSink{}
+	var events []Event
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.PageMode = PageModeAuto
+	cfg.RespectRobots = false
+	cfg.FollowSitemap = false
+	cfg.Persist = false
+	cfg.Workers = 1
+	cfg.FailureSink = sink
+	cfg.Emit = func(event Event) { events = append(events, event) }
+	res, err := New(seed, cfg, t.Logf).Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if sink.received.Internal == nil {
+		t.Fatal("private sink did not receive Internal diagnostics")
+	}
+	if len(res.Failures) != 1 {
+		t.Fatalf("result failures = %d, want 1", len(res.Failures))
+	}
+	resultDetail := res.Failures[0].Detail
+	if resultDetail.Internal != nil || resultDetail.DiagnosticPath != "" {
+		t.Fatalf("public result retained internal detail: %+v", resultDetail)
+	}
+	if resultDetail.PublicReportPath != `C:\reports\crawl-failure.json` {
+		t.Fatalf("safe public report path = %q", resultDetail.PublicReportPath)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", resultDetail), "malicious-sentinel") {
+		t.Fatalf("public result contains sink token: %+v", resultDetail)
+	}
+	for _, event := range events {
+		if event.Failure == nil {
+			continue
+		}
+		if event.Failure.Internal != nil || event.Failure.DiagnosticPath != "" || strings.Contains(fmt.Sprintf("%+v", event), "malicious-sentinel") {
+			t.Fatalf("public event retained malicious sink output: %+v", event)
+		}
 	}
 }
 

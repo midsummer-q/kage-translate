@@ -70,3 +70,23 @@
   out-of-prefix redirects without requesting/saving external content, token
   redaction in Event and Result without a diagnostics sink, serialized events,
   browser mode after CLI overlays, and all requested retry cases.
+
+## Fix round 2
+
+- `recordCrawlFailure` now treats a diagnostics sink as a private boundary: it
+  can receive `Internal` data for local diagnostic storage. Returned sink data
+  is untrusted and passes through `publicFailure` before Event or Result.
+- Public failures are redacted again after a sink return, always have
+  `Internal=nil` and no `DiagnosticPath`, and retain `PublicReportPath` only
+  when it is unchanged by credential redaction.
+
+### Fix round 2 focused verification
+
+`& C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\go\bin\go.exe test ./clone ./cli -run 'Test(CrawlFailure|FetchPage|CloneAuto|CloneConfig|RetryAfter|RetryableFetchStatuses|EmitSerializes|CrawlDelay)' -v`
+
+- PASS: `github.com/tamnd/kage/clone` (3.787s).
+- PASS: `github.com/tamnd/kage/cli` (2.671s).
+- Added sentinel coverage for nil-sink public Event/Result failures and for a
+  malicious custom sink: the sink observes private `Internal`; its unredacted
+  token/internal return cannot reach Event or Result; a safe public report path
+  remains available.

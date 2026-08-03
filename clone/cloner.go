@@ -581,6 +581,7 @@ func (c *Cloner) recordCrawlFailure(stage diagnostics.Stage, rawURL string, err 
 			detail = recorded
 		}
 	}
+	detail = publicFailure(detail)
 	c.emit(Event{Stage: "failure", URL: rawURL, Message: detail.Message, Failure: &detail})
 	return detail
 }
@@ -589,10 +590,23 @@ func redactEvent(event Event) Event {
 	event.URL = diagnostics.Redact(event.URL)
 	event.Message = diagnostics.Redact(event.Message)
 	if event.Failure != nil {
-		detail := redactFailure(*event.Failure)
+		detail := publicFailure(*event.Failure)
 		event.Failure = &detail
 	}
 	return event
+}
+
+// publicFailure is the one-way boundary from a private diagnostic sink back to
+// Result and Event. A sink can return arbitrary data, so public fields are
+// redacted again and all internal-only state is removed unconditionally.
+func publicFailure(detail diagnostics.Failure) diagnostics.Failure {
+	detail = redactFailure(detail)
+	detail.Internal = nil
+	detail.DiagnosticPath = ""
+	if detail.PublicReportPath != "" && diagnostics.Redact(detail.PublicReportPath) != detail.PublicReportPath {
+		detail.PublicReportPath = ""
+	}
+	return detail
 }
 
 func redactFailure(detail diagnostics.Failure) diagnostics.Failure {
