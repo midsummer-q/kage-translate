@@ -42,8 +42,10 @@ type Summary struct {
 
 // CloneSummary is the public, path-free accounting projection of clone.Result.
 type CloneSummary struct {
-	Pages, PagePaths, PagesLinked, Assets, AssetSkipped int64
-	PageErrors, AssetErrors, Skipped                    int64
+	Pages   int64 `json:"pages"`
+	Assets  int64 `json:"assets"`
+	Skipped int64 `json:"skipped"`
+	Failed  int   `json:"failed"`
 }
 
 type workflowMarker struct {
@@ -102,14 +104,14 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 		summary.Clone = marker.Clone
 	} else {
 		cloneResult, cloneErr = clone.New(seed, cloneCfg, nil).Run(ctx)
-		summary.Clone = publicCloneSummary(cloneResult)
+		summary.Clone = publicCloneSummary(seed, cloneCfg, cloneResult)
 	}
 	if cloneErr == nil && hasRetryableCloneFailure(cloneResult) {
 		retryCfg := cloneCfg
 		retryCfg.Workers = 1
 		retryCfg.BrowserPages = 1
 		cloneResult, cloneErr = clone.New(seed, retryCfg, nil).Run(ctx)
-		summary.Clone = publicCloneSummary(cloneResult)
+		summary.Clone = publicCloneSummary(seed, cloneCfg, cloneResult)
 	}
 	summary.Failures = summaryFailures(seed, cloneCfg, cloneResult, translate.Report{})
 	if cloneErr != nil {
@@ -325,8 +327,8 @@ func summaryFailures(seed *url.URL, cfg clone.Config, cloneResult clone.Result, 
 	return uniqueFailures(failures)
 }
 
-func publicCloneSummary(result clone.Result) CloneSummary {
-	return CloneSummary{Pages: result.Pages, PagePaths: result.PagePaths, PagesLinked: result.PagesLinked, Assets: result.Assets, AssetSkipped: result.AssetSkipped, PageErrors: result.PageErrors, AssetErrors: result.AssetErrors, Skipped: result.Skipped}
+func publicCloneSummary(seed *url.URL, cfg clone.Config, result clone.Result) CloneSummary {
+	return CloneSummary{Pages: result.Pages, Assets: result.Assets, Skipped: result.Skipped, Failed: len(cloneFailurePaths(seed, cfg, result))}
 }
 func failureKey(f diagnostics.Failure) string {
 	return strings.Join([]string{f.RelPath, f.URL, string(f.Stage), f.Code, f.Subcode}, "\x00")

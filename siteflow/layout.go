@@ -146,11 +146,22 @@ func updateGitignore(root string) error {
 	const start = "# >>> kage private workflow >>>"
 	const end = "# <<< kage private workflow <<<"
 	managed := start + "\n/.kage/\n" + end + "\n"
-	if strings.Count(string(data), managed) == 1 {
-		return nil
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	starts, ends := []int{}, []int{}
+	for index, line := range lines {
+		if line == start {
+			starts = append(starts, index)
+		}
+		if line == end {
+			ends = append(ends, index)
+		}
 	}
-	if strings.Contains(string(data), start) || strings.Contains(string(data), end) {
-		return fmt.Errorf("workflow gitignore has duplicate private entries")
+	if len(starts) != 0 || len(ends) != 0 {
+		if len(starts) == 1 && len(ends) == 1 && ends[0] == starts[0]+2 && lines[starts[0]+1] == "/.kage/" {
+			return nil
+		}
+		return fmt.Errorf("workflow gitignore has malformed private block")
 	}
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		data = append(data, '\n')

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/tamnd/kage/browser"
+	"github.com/tamnd/kage/clone"
 	"github.com/tamnd/kage/translate"
 	"github.com/tamnd/kage/urlx"
 )
@@ -96,6 +97,9 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(string(summaryJSON), "page_paths") || strings.Contains(string(summaryJSON), "PagePaths") || !strings.Contains(string(summaryJSON), `"clone": {`) || !strings.Contains(string(summaryJSON), `"failed": 0`) {
+		t.Fatalf("clone summary schema=%s", summaryJSON)
+	}
 	for _, private := range []string{layout.SourceRoot, layout.TranslatedRoot, layout.DiagnosticsRoot, `"out_dir": "` + layout.SourceRoot} {
 		if strings.Contains(string(summaryJSON), private) {
 			t.Fatalf("public summary leaked %q: %s", private, summaryJSON)
@@ -177,7 +181,7 @@ func TestResolveLayoutRejectsUnsafeRootsAndGitignoreComments(t *testing.T) {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(out, ".gitignore"), []byte("# user comment /.kage/\nuser-entry\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(out, ".gitignore"), []byte("# user comment /.kage/\n# # >>> kage private workflow >>>\n# # <<< kage private workflow <<<\nuser-entry\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	layout, err := ResolveLayout(DefaultConfig("https://example.test", out))
@@ -228,6 +232,33 @@ func TestPublishMirrorExcludesCaseVariantInternalAndReportRoots(t *testing.T) {
 	for _, rel := range []string{"Reports/hidden.html", "REPORTS/hidden.html", "_KAGE/hidden.html", ".KAGE/hidden.html"} {
 		if fileExists(filepath.Join(public, filepath.FromSlash(rel))) {
 			t.Fatalf("published internal %s", rel)
+		}
+	}
+}
+
+func TestPublishMirrorRemovesOnlyVerifiedInScopeCaptureFailure(t *testing.T) {
+	root := t.TempDir()
+	staging, public := filepath.Join(root, "stage"), filepath.Join(root, "public")
+	for _, path := range []string{filepath.Join(staging, "bad", "index.html"), filepath.Join(public, "bad", "index.html"), filepath.Join(public, "keep.html")} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := publishMirror(staging, public, map[string]bool{"bad/index.html": true}); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(filepath.Join(public, "bad", "index.html")) || !fileExists(filepath.Join(public, "keep.html")) {
+		t.Fatal("stale or unrelated public file handling is unsafe")
+	}
+	seed, _ := urlx.ParseSeed("https://example.test/docs/")
+	cfg := clone.DefaultConfig()
+	cfg.ScopePrefix = "/docs/"
+	for _, raw := range []string{"https://evil.test/docs/x", "https://example.test/other", "%%%"} {
+		if _, ok := cloneFailurePath(seed, cfg, clone.Failure{Kind: "page", URL: raw}); ok {
+			t.Fatalf("unsafe failure accepted: %q", raw)
 		}
 	}
 }
