@@ -47,6 +47,20 @@ func TestStoreWritesPublicAndInternalDiagnosticsWithoutSecrets(t *testing.T) {
 	}
 }
 
+func TestPublicReportReferenceAcceptsOnlySafePublicDescendants(t *testing.T) {
+	for _, test := range []struct{ value, want string }{
+		{"reports/errors/run-1.json", "reports/errors/run-1.json"},
+		{"reports/errors/nested/run-1.json", "reports/errors/nested/run-1.json"},
+		{"/reports/errors/x.json", ""}, {`C:\reports\errors\x.json`, ""}, {`\\server\share\x`, ""},
+		{"reports/errors//x.json", ""}, {"reports/errors/../x.json", ""}, {"reports/errors/.kage/x.json", ""},
+		{"reports/errors/%2e%2e/x.json", ""}, {"reports/errors/_KAGE/x.json", ""}, {"reports/errors/x:y.json", ""},
+	} {
+		if got := PublicReportReference(test.value); got != test.want {
+			t.Errorf("PublicReportReference(%q)=%q want %q", test.value, got, test.want)
+		}
+	}
+}
+
 func TestStorePublicJSONOmitsPrivateDiagnosticPathAndInternalDetail(t *testing.T) {
 	root := t.TempDir()
 	store := Store{

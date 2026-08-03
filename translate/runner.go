@@ -180,7 +180,7 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 		stateRoot: cfg.OutDir, state: state,
 	}
 
-	report := Report{SchemaVersion: reportSchemaVersion, Selected: make([]string, 0, len(pages))}
+	report := Report{SchemaVersion: reportSchemaVersion, RunID: diagnostics.Redact(cfg.RunID), Selected: make([]string, 0, len(pages))}
 	for _, page := range pages {
 		report.Selected = append(report.Selected, page.RelPath)
 	}
@@ -563,22 +563,10 @@ func publicFailure(failure diagnostics.Failure) diagnostics.Failure {
 	for index := range failure.Advice {
 		failure.Advice[index] = diagnostics.Redact(failure.Advice[index])
 	}
-	failure.PublicReportPath = publicReportPath(failure.PublicReportPath)
+	failure.PublicReportPath = diagnostics.PublicReportReference(failure.PublicReportPath)
 	failure.DiagnosticPath = ""
 	failure.Internal = nil
 	return failure
-}
-
-func publicReportPath(value string) string {
-	value = filepath.ToSlash(strings.TrimSpace(value))
-	if !strings.HasPrefix(value, "reports/errors/") || strings.Contains(value, "\\") || strings.Contains(value, "/../") || strings.Contains(value, ".kage") {
-		return ""
-	}
-	parts := strings.Split(value, "/")
-	if len(parts) < 3 || parts[len(parts)-1] == "" {
-		return ""
-	}
-	return value
 }
 
 // translateAdaptive isolates malformed provider responses without discarding good work.

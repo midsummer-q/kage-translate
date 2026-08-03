@@ -10,7 +10,7 @@ import (
 
 func TestExtractSegmentsGroupsBlocksAndProtectsStructure(t *testing.T) {
 	doc := parseSegmentHTML(t, `<html><head><title>Sample Manual</title></head><body><main><h1>Install Guide</h1><p id="lesson">Use <strong>the tool</strong>, run <code>kage --help</code>, visit https://example.com.</p><p hidden>secret text</p></main></body></html>`)
-	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain, Selector: "main"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestExtractSegmentsGroupsBlocksAndProtectsStructure(t *testing.T) {
 
 func TestSegmentDocumentApplyPreservesHTMLAndProtectedContent(t *testing.T) {
 	doc := parseSegmentHTML(t, `<html><head><title>Sample Manual</title></head><body><main><h1>Install Guide</h1><p id="lesson" class="lead">Use <strong>the tool</strong>, run <code>kage --help</code>, visit https://example.com.</p></main></body></html>`)
-	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain, Selector: "main"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestSegmentDocumentApplyRejectsInvalidTranslationBeforeMutation(t *testing.
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			doc := parseSegmentHTML(t, `<html><head><title>Sample Manual</title></head><body><main><h1>Install Guide</h1><p>Use <strong>the tool</strong>, run <code>kage --help</code>, visit https://example.com.</p></main></body></html>`)
-			roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})
+			roots, err := FindContentRoots(doc, Config{Scope: ScopeMain, Selector: "main"})
 			if err != nil {
 				t.Fatal(err)
 			}

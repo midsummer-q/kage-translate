@@ -28,7 +28,7 @@ $env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
 <out>/.kage/diagnostics/  完整模型响应和内部诊断
 ```
 
-公开的 `reports/summary.json` 与脱敏的 `reports/errors/` 则有意保留，可随站点打包。历史镜像的 `_kage` 本地资源仍是公开资源；不要把它与新的私有 `.kage` 混淆。
+公开的 `reports/summary.json` 与脱敏的 `reports/errors/` 则有意保留，可随站点打包。公开摘要使用 schema 2：不再包含绝对 `out_dir`，并且任何失败报告引用都只能是经过校验的相对 `reports/errors/...` 路径；它还会列出仅包含名称的显式覆盖项。历史镜像的 `_kage` 本地资源仍是公开资源；不要把它与新的私有 `.kage` 混淆。
 
 中断后运行相同命令可继续。`--retry-failed` 只重新处理上次最终失败页面。站点 profile 只在主机和页面结构仍匹配时复用；失效、缺失或不合法的 profile 会自动忽略并重新学习，避免把旧正文选择应用于新的页面形状。
 

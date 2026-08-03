@@ -213,10 +213,7 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 // gate to explicit semantic/profile roots as to heuristic roots.
 func contentCandidate(rule ContentRule, visible, links int, source string) CandidateDecision {
 	candidate := CandidateDecision{Rule: rule, VisibleChars: visible, LinkChars: links}
-	// Semantic and profiled roots already express a high-confidence author
-	// intent; require actual visible text, while keeping the stricter 80-rune
-	// threshold for unlabelled heuristic candidates.
-	if visible == 0 {
+	if visible < 80 {
 		candidate.Reason = "too little visible content"
 		return candidate
 	}

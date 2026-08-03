@@ -66,7 +66,7 @@ func TestProfileOptionalInvalidArtifactsAreCleanMissesAndFallbackToInference(t *
 			if err != nil || exists || got != (Profile{}) {
 				t.Fatalf("profile=%+v exists=%v err=%v", got, exists, err)
 			}
-			doc := parseHTML(t, `<body><main><p>Body</p></main></body>`)
+			doc := parseHTML(t, `<body><main><p>`+strings.Repeat("Body prose for conservative profile inference. ", 3)+`</p></main></body>`)
 			cfg := translate.Config{Scope: translate.ScopeMain}
 			if roots, decision, findErr := translate.FindContentRootsDetailed(doc, cfg); findErr != nil || len(roots) != 1 || decision.Strategy != "semantic" {
 				t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, findErr)
@@ -76,7 +76,7 @@ func TestProfileOptionalInvalidArtifactsAreCleanMissesAndFallbackToInference(t *
 	if err := SaveProfile(path, valid); err != nil {
 		t.Fatal(err)
 	}
-	staleDoc := parseHTML(t, `<body><article><p>Body</p></article></body>`)
+	staleDoc := parseHTML(t, `<body><article><p>`+strings.Repeat("Body prose for conservative profile inference. ", 3)+`</p></article></body>`)
 	loaded, exists, err := LoadProfile(path)
 	if err != nil || !exists || ProfileCurrent(loaded, "example.test", staleDoc) {
 		t.Fatalf("profile=%+v exists=%v current=%v err=%v", loaded, exists, ProfileCurrent(loaded, "example.test", staleDoc), err)

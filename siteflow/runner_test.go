@@ -76,6 +76,7 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 
 	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "cmake-zh"))
 	cfg.HTTPClient = server.Client()
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
 	cfg.Renderer = &workflowRenderer{html: `<html><body><main><h1>Rendered shell</h1><p>Rendered content for the browser fallback.</p></main></body></html>`}
 	provider := &workflowProvider{}
 	var events []Event
@@ -85,6 +86,9 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	}
 	if summary.Translation.Cancelled || len(summary.Translation.Failed) != 0 {
 		t.Fatalf("summary=%+v", summary)
+	}
+	if !validRunID(summary.RunID) || summary.Translation.RunID != summary.RunID {
+		t.Fatalf("run identity summary=%q translation=%q", summary.RunID, summary.Translation.RunID)
 	}
 	if !fileContains(filepath.Join(cfg.OutDir, "index.html"), "中文") {
 		t.Fatal("missing published translation")
@@ -401,6 +405,7 @@ func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
 	cfg.Overrides.Workers = 1
 	cfg.Overrides.BatchSizeSet = true
 	cfg.Overrides.BatchSize = 1
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
 	firstProvider := &cancelAfterWrittenProvider{}
 	first, err := Run(ctx, cfg, firstProvider, func(event Event) {
 		if event.Phase == "translate" && event.Status == "written" && event.RelPath == "index.html" {
@@ -462,6 +467,7 @@ func TestRunRetryFailedTranslatesOnlyPreviouslyFailedPath(t *testing.T) {
 	defer server.Close()
 	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "retry"))
 	cfg.HTTPClient = server.Client()
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
 	provider := &retryProvider{failBad: true}
 	first, err := Run(context.Background(), cfg, provider, nil)
 	if err != nil {
@@ -469,6 +475,9 @@ func TestRunRetryFailedTranslatesOnlyPreviouslyFailedPath(t *testing.T) {
 	}
 	if len(first.Translation.Failed) != 1 || first.Translation.Failed[0] != "bad/index.html" {
 		t.Fatalf("first report=%+v", first.Translation)
+	}
+	if first.RunID == "" || first.Translation.RunID != first.RunID || diagnostics.PublicReportReference(first.Translation.Failures[0].Detail.PublicReportPath) == "" {
+		t.Fatalf("run/report identity=%+v", first)
 	}
 	provider.reset(false)
 	cfg.RetryFailed = true
@@ -515,6 +524,16 @@ func TestRunRetryFailedWithCorruptReportStopsBeforeProviderWork(t *testing.T) {
 	provider := &workflowProvider{}
 	_, err = Run(context.Background(), cfg, provider, nil)
 	if err == nil || !strings.Contains(err.Error(), "requires a valid prior translation report") || provider.calls != 0 {
+		t.Fatalf("err=%v calls=%d", err, provider.calls)
+	}
+}
+
+func TestRunRejectsCredentialShapedExplicitRunIDBeforeProviderWork(t *testing.T) {
+	cfg := DefaultConfig("https://example.test/", filepath.Join(t.TempDir(), "run-id"))
+	cfg.RunID = "sk-secret-run-id"
+	provider := &workflowProvider{}
+	_, err := Run(context.Background(), cfg, provider, nil)
+	if err == nil || provider.calls != 0 {
 		t.Fatalf("err=%v calls=%d", err, provider.calls)
 	}
 }

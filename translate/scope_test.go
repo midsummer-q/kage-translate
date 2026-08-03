@@ -105,6 +105,25 @@ func TestFindContentRootsRejectsEmptyProfileRuleForProseFallback(t *testing.T) {
 	}
 }
 
+func TestFindContentRootsRejectsShortSemanticAndProfileCandidates(t *testing.T) {
+	for _, test := range []struct{ name, root, profile string }{
+		{"main", "<main><p>short</p></main>", ""}, {"article", "<article><p>short</p></article>", ""},
+		{"role-main", `<div role="main"><p>short</p></div>`, ""}, {"profile", "<article><p>short</p></article>", "article"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			doc := parseScopeHTML(t, `<body>`+test.root+`<section id="prose"><h1>Guide</h1><p>`+scopeLongText()+scopeLongText()+`</p></section></body>`)
+			cfg := Config{Scope: ScopeMain}
+			if test.profile != "" {
+				cfg.ProfileRule = ContentRule{Kind: test.profile}
+			}
+			roots, decision, err := FindContentRootsDetailed(doc, cfg)
+			if err != nil || len(roots) != 1 || attrValue(roots[0], "id") != "prose" || len(decision.Candidates) == 0 || decision.Candidates[0].Accepted || decision.Candidates[0].Reason != "too little visible content" {
+				t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+			}
+		})
+	}
+}
+
 func TestFindContentRootsIgnoresHiddenSemanticCandidate(t *testing.T) {
 	doc := parseScopeHTML(t, `<html><body><main hidden><p>`+scopeLongText()+`</p></main><section><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
 	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})

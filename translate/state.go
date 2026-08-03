@@ -60,6 +60,7 @@ type RunState struct {
 // Report contains actual run outcomes and counters only.
 type Report struct {
 	SchemaVersion int           `json:"schema_version"`
+	RunID         string        `json:"run_id,omitempty"`
 	Selected      []string      `json:"selected"`
 	Succeeded     []string      `json:"succeeded"`
 	Failed        []string      `json:"failed"`
@@ -245,6 +246,7 @@ func normalizeReport(report *Report) error {
 		return fmt.Errorf("translation report is invalid")
 	}
 	report.Selected = sortedPaths(report.Selected)
+	report.RunID = diagnostics.Redact(report.RunID)
 	report.Succeeded = sortedPaths(report.Succeeded)
 	failedSet := make(map[string]struct{}, len(report.Failed))
 	for _, rel := range report.Failed {
@@ -298,6 +300,8 @@ func redactReportFailure(failure diagnostics.Failure) diagnostics.Failure {
 		failure.Advice[index] = diagnostics.Redact(failure.Advice[index])
 	}
 	failure.Internal = nil
+	failure.DiagnosticPath = ""
+	failure.PublicReportPath = diagnostics.PublicReportReference(failure.PublicReportPath)
 	return failure
 }
 

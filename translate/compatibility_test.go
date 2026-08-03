@@ -24,6 +24,7 @@ func TestTranslatedMirrorCompatibilityWithServeAndPack(t *testing.T) {
 	cfg := DefaultConfig(source)
 	cfg.OutDir = out
 	cfg.Workers = 1
+	cfg.Selector = "main"
 	if _, err := Run(context.Background(), cfg, &fakeProvider{}, nil); err != nil {
 		t.Fatal(err)
 	}

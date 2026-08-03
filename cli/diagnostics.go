@@ -11,7 +11,10 @@ import (
 	"github.com/tamnd/kage/siteflow"
 )
 
-const maxTerminalValue = 240
+const (
+	maxTerminalValue = 240
+	maxTerminalItems = 8
+)
 
 func renderFailure(w io.Writer, failure diagnostics.Failure) {
 	stage := failureStageLabel(failure.Stage)
@@ -46,11 +49,11 @@ func renderFailure(w io.Writer, failure diagnostics.Failure) {
 		fmt.Fprintf(w, "\n  响应长度：%d", failure.ResponseLength)
 	}
 	if failure.ResponsePreview != "" {
-		fmt.Fprintf(w, "\n  响应预览：已安全摘要（%d 字符）", len([]rune(diagnostics.Redact(failure.ResponsePreview))))
+		fmt.Fprintf(w, "\n  响应预览：%s（%d 字符）", structuralPreview(failure.ResponsePreview), len([]rune(diagnostics.Redact(failure.ResponsePreview))))
 	}
 	if len(failure.Attempts) > 0 {
 		fmt.Fprint(w, "\n  尝试：")
-		for _, attempt := range failure.Attempts {
+		for _, attempt := range failure.Attempts[:min(len(failure.Attempts), maxTerminalItems)] {
 			action, outcome := safeCode(attempt.Action), safeCode(attempt.Outcome)
 			if action == "" || outcome == "" {
 				continue
@@ -70,20 +73,53 @@ func renderFailure(w io.Writer, failure diagnostics.Failure) {
 
 func safeTerminalDetail(value string) string {
 	value = diagnostics.Redact(value)
-	if value == "" || hasPrivateComponent(value) || strings.Contains(value, "../") || strings.HasPrefix(value, "/") || strings.Contains(value, `:\\`) || strings.Contains(strings.ToLower(value), "raw body") {
+	if value == "" || unsafeTerminalText(value) {
 		return ""
 	}
 	return boundedTerminalText(value)
 }
 
 func safeAdvice(values []string) []string {
-	result := make([]string, 0, len(values))
-	for _, value := range values {
+	result := make([]string, 0, min(len(values), maxTerminalItems))
+	for _, value := range values[:min(len(values), maxTerminalItems)] {
 		if safe := safeTerminalDetail(value); safe != "" {
 			result = append(result, safe)
 		}
 	}
 	return result
+}
+
+func structuralPreview(value string) string {
+	value = strings.TrimSpace(diagnostics.Redact(value))
+	if unsafeTerminalText(value) {
+		return "已省略"
+	}
+	if strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[") {
+		return "JSON 结构"
+	}
+	return "文本结构"
+}
+
+func unsafeTerminalText(value string) bool {
+	lower := strings.ToLower(value)
+	if hasPrivateComponent(value) || strings.Contains(value, "../") || strings.Contains(value, `:\`) || strings.HasPrefix(value, `\\`) || strings.HasPrefix(value, "/") || strings.Contains(lower, "/home/") || strings.Contains(lower, "/users/") || strings.Contains(lower, "/tmp/") || strings.Contains(lower, "/var/") || strings.Contains(lower, "raw body") {
+		return true
+	}
+	run := 0
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			return true
+		}
+		if unicode.IsLetter(character) || unicode.IsDigit(character) {
+			run++
+			if run > 48 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
 }
 
 func renderSiteEvent(w io.Writer, event siteflow.Event) {
@@ -190,15 +226,7 @@ func safeCode(value string) string {
 }
 
 func safePublicReportPath(value string) string {
-	value = safeRelativePath(value)
-	if value == "" {
-		return ""
-	}
-	parts := strings.Split(value, "/")
-	if len(parts) < 3 || parts[0] != "reports" || parts[1] != "errors" {
-		return ""
-	}
-	return value
+	return diagnostics.PublicReportReference(value)
 }
 
 func hasPrivateComponent(value string) bool {

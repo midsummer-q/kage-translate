@@ -66,6 +66,9 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	if err != nil {
 		return Summary{}, err
 	}
+	if requested := strings.TrimSpace(cfg.RunID); requested != "" && (!validRunID(requested) || diagnostics.Redact(requested) != requested) {
+		return Summary{}, errors.New("workflow run ID is invalid")
+	}
 	cfg.RunID = workflowRunID(cfg.RunID)
 	summary := Summary{SchemaVersion: 2, RunID: cfg.RunID, URL: diagnostics.Redact(cfg.URL), Overrides: overrideNames(cfg.Overrides)}
 	if err := EnsureLayout(layout); err != nil {
@@ -431,7 +434,7 @@ func publicSummaryFailure(failure diagnostics.Failure) diagnostics.Failure {
 	failure.Cause = diagnostics.Redact(failure.Cause)
 	failure.ResponsePreview = diagnostics.Preview(failure.ResponsePreview, 1024)
 	failure.Internal = nil
-	failure.PublicReportPath = publicReportReference(failure.PublicReportPath)
+	failure.PublicReportPath = diagnostics.PublicReportReference(failure.PublicReportPath)
 	failure.DiagnosticPath = ""
 	return failure
 }
@@ -444,18 +447,6 @@ func saveSummary(path string, summary Summary) error {
 		return err
 	}
 	return atomicWrite(path, append(encoded, '\n'))
-}
-
-func publicReportReference(value string) string {
-	value = filepath.ToSlash(strings.TrimSpace(value))
-	if !strings.HasPrefix(value, "reports/errors/") || strings.Contains(value, "\\") || strings.Contains(value, "/../") || strings.Contains(value, ".kage") {
-		return ""
-	}
-	parts := strings.Split(value, "/")
-	if len(parts) < 3 || parts[len(parts)-1] == "" {
-		return ""
-	}
-	return value
 }
 
 func workflowRunID(value string) string {

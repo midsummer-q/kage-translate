@@ -322,6 +322,7 @@ func TestRunBoundsPageWorkerConcurrency(t *testing.T) {
 	cfg.OutDir = out
 	cfg.Workers = 2
 	cfg.BatchSize = 10
+	cfg.Selector = "main"
 	if _, err := Run(context.Background(), cfg, provider, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -343,6 +344,7 @@ func TestRunReusesFirstConcurrentTranslationForSharedSource(t *testing.T) {
 	cfg.OutDir = out
 	cfg.Workers = 2
 	cfg.BatchSize = 1
+	cfg.Selector = "main"
 	result, err := Run(context.Background(), cfg, provider, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -375,6 +377,7 @@ func TestRunContinuesAfterPageLevelScopeFailure(t *testing.T) {
 	cfg := DefaultConfig(source)
 	cfg.OutDir = out
 	cfg.Workers = 1
+	cfg.Selector = "main"
 	result, err := Run(context.Background(), cfg, &fakeProvider{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -399,6 +402,7 @@ func TestRunRetriesOnlyMarkerInvalidBatchSegmentsIndividually(t *testing.T) {
 	cfg.OutDir = out
 	cfg.Workers = 1
 	cfg.BatchSize = 20
+	cfg.Selector = "main"
 
 	result, err := Run(context.Background(), cfg, provider, nil)
 	if err != nil {
@@ -431,6 +435,7 @@ func TestRunSplitsMarkerInvalidSingletonIntoTextNodes(t *testing.T) {
 	cfg.OutDir = out
 	cfg.Workers = 1
 	cfg.BatchSize = 20
+	cfg.Selector = "main"
 
 	result, err := Run(context.Background(), cfg, provider, nil)
 	if err != nil {
@@ -463,6 +468,7 @@ func TestRunSplitsMarkerInvalidSingletonAroundProtectedNodes(t *testing.T) {
 	cfg.OutDir = out
 	cfg.Workers = 1
 	cfg.BatchSize = 20
+	cfg.Selector = "main"
 
 	result, err := Run(context.Background(), cfg, provider, nil)
 	if err != nil {
@@ -593,8 +599,12 @@ func TestRunFallsBackAfterProtectedMarkerProviderErrorRetries(t *testing.T) {
 	cfg.Workers = 1
 	provider := &protectedMarkerProvider{}
 	result, err := Run(context.Background(), cfg, provider, nil)
-	if err != nil || len(result.Report.Failed) != 0 || provider.callCount() <= maxFormatRecoverySameBatchTry {
+	if err != nil || len(result.Report.Failed) != 0 || provider.callCount() != 5 {
 		t.Fatalf("result=%+v calls=%d err=%v", result.Report, provider.callCount(), err)
+	}
+	second, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil || len(second.Report.Failed) != 0 || second.Report.APIRequests != 0 || provider.callCount() != 5 {
+		t.Fatalf("second=%+v calls=%d err=%v", second.Report, provider.callCount(), err)
 	}
 }
 
@@ -606,6 +616,7 @@ func TestRunRetainsPageOutcomeWhenFailureSinkCannotPersist(t *testing.T) {
 	cfg := DefaultConfig(source)
 	cfg.OutDir = filepath.Join(root, "out")
 	cfg.Workers = 1
+	cfg.Selector = "main"
 	cfg.FailureSink = failingSink{}
 	result, err := Run(context.Background(), cfg, &sinkFailureProvider{}, nil)
 	if err != nil {
@@ -960,6 +971,7 @@ func runnerConfig(source, out string) Config {
 	cfg.Include = []string{"selected/**"}
 	cfg.BatchSize = 20
 	cfg.Workers = 1
+	cfg.Selector = "main"
 	return cfg
 }
 
@@ -971,6 +983,7 @@ func fixtureConfig(t *testing.T, body string) Config {
 	cfg := DefaultConfig(source)
 	cfg.OutDir = filepath.Join(root, "out")
 	cfg.Workers = 1
+	cfg.Selector = "main"
 	return cfg
 }
 

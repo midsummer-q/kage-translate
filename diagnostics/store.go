@@ -17,6 +17,30 @@ const (
 	maxInternalRecord = 16 << 20
 )
 
+// PublicReportReference validates the only path form that may cross into
+// publishable reports or terminal output. It deliberately accepts no platform
+// path syntax, percent encoding, private components, or traversal.
+func PublicReportReference(value string) string {
+	if value == "" || strings.ContainsAny(value, `\\:%`) || strings.HasPrefix(value, "/") || strings.Contains(value, "//") {
+		return ""
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) < 3 || parts[0] != "reports" || parts[1] != "errors" {
+		return ""
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".kage") || strings.EqualFold(part, "_kage") {
+			return ""
+		}
+		for _, character := range part {
+			if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || character == '.' || character == '_' || character == '-') {
+				return ""
+			}
+		}
+	}
+	return value
+}
+
 type Store struct {
 	PublicRoot   string
 	InternalRoot string
@@ -71,7 +95,7 @@ func (s *Store) Record(f Failure) (Failure, error) {
 	internalPath := filepath.Join(s.InternalRoot, name)
 	// PublicReportPath crosses the public report boundary. It is a stable,
 	// validated reference from the publish root, never the local write path.
-	f.PublicReportPath = filepath.ToSlash(filepath.Join("reports", "errors", name))
+	f.PublicReportPath = PublicReportReference(filepath.ToSlash(filepath.Join("reports", "errors", name)))
 	f.DiagnosticPath = internalPath
 
 	publicFailure := f
