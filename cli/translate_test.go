@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,6 +180,33 @@ func TestTranslateCommandPersistsDeepSeekFailureWithoutTerminalLeak(t *testing.T
 	}
 	if _, err := os.Stat(filepath.Join(out, ".kage", "diagnostics")); err != nil {
 		t.Fatalf("expected .kage diagnostics: %v", err)
+	}
+}
+
+func TestTranslateCommandSuppressesInjectedPathsAndFatalError(t *testing.T) {
+	const private = `C:\private\_KAGE\state.json`
+	source := t.TempDir()
+	oldGetenv, oldRun := translationGetenv, runTranslation
+	defer func() { translationGetenv, runTranslation = oldGetenv, oldRun }()
+	translationGetenv = func(string) string { return "sk-do-not-print" }
+	runTranslation = func(_ context.Context, _ core.Config, _ core.Provider, emit core.EmitFunc) (core.Result, error) {
+		emit(core.Event{Stage: "written", RelPath: private})
+		return core.Result{OutDir: private}, errors.New("PRIVATE_RUNNER_BODY")
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := newTranslateCmd()
+	cmd.SetArgs([]string{source})
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	err := cmd.Execute()
+	combined := stdout.String() + stderr.String() + errorText(err)
+	for _, forbidden := range []string{private, "PRIVATE_RUNNER_BODY", ".kage", "_kage"} {
+		if strings.Contains(strings.ToLower(combined), strings.ToLower(forbidden)) {
+			t.Fatalf("unsafe legacy output contains %q: %q", forbidden, combined)
+		}
+	}
+	if exitCode(err) != 1 || !strings.Contains(stdout.String(), source+"-zh-CN") {
+		t.Fatalf("err=%v stdout=%q", err, stdout.String())
 	}
 }
 

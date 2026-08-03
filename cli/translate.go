@@ -104,16 +104,19 @@ func runTranslateCommand(cmd *cobra.Command, source string, flags *translateFlag
 		case "cancelled":
 			label = "已取消"
 		}
-		fmt.Fprintf(cmd.ErrOrStderr(), "%s %s（%d/%d） 缓存命中 %d  API 请求 %d  失败 %d\n",
-			label, event.RelPath, event.Completed, event.Total, event.CacheHits, event.APIRequests, event.Failed)
+		if relPath := safeRelativePath(event.RelPath); relPath != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "%s %s（%d/%d） 缓存命中 %d  API 请求 %d  失败 %d\n", label, relPath, event.Completed, event.Total, event.CacheHits, event.APIRequests, event.Failed)
+		} else {
+			fmt.Fprintf(cmd.ErrOrStderr(), "%s（%d/%d） 缓存命中 %d  API 请求 %d  失败 %d\n", label, event.Completed, event.Total, event.CacheHits, event.APIRequests, event.Failed)
+		}
 	}
 	result, runErr := runTranslation(cmd.Context(), cfg, provider, emit)
-	printTranslateSummary(cmd, result)
+	printTranslateSummary(cmd, cfg.OutDir, result.Report)
 	if errors.Is(runErr, context.Canceled) {
 		return &ExitError{Code: 130, Err: errors.New("翻译已中断，断点状态已经保存")}
 	}
 	if runErr != nil {
-		return &ExitError{Code: 1, Err: runErr}
+		return &ExitError{Code: 1, Err: errors.New("翻译失败；请查看公开报告了解详情")}
 	}
 	if len(result.Report.Failed) > 0 {
 		for _, failure := range result.Report.Failures {
@@ -124,11 +127,10 @@ func runTranslateCommand(cmd *cobra.Command, source string, flags *translateFlag
 	return nil
 }
 
-func printTranslateSummary(cmd *cobra.Command, result core.Result) {
-	if strings.TrimSpace(result.OutDir) == "" {
-		return
+func printTranslateSummary(cmd *cobra.Command, configuredOut string, report core.Report) {
+	if output := safeConfiguredOutput(configuredOut); output != "" {
+		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", output)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", result.OutDir)
 	fmt.Fprintf(cmd.OutOrStdout(), "成功：%d  失败：%d  缓存命中：%d  API 请求：%d\n",
-		len(result.Report.Succeeded), len(result.Report.Failed), result.Report.CacheHits, result.Report.APIRequests)
+		len(report.Succeeded), len(report.Failed), report.CacheHits, report.APIRequests)
 }

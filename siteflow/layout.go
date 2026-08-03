@@ -83,7 +83,7 @@ func safeOutputRoot(value string) (string, error) {
 
 func containsKageComponent(path string) bool {
 	for _, part := range strings.FieldsFunc(filepath.Clean(path), func(r rune) bool { return r == '/' || r == '\\' }) {
-		if strings.EqualFold(part, ".kage") {
+		if strings.EqualFold(part, ".kage") || strings.EqualFold(part, "_kage") {
 			return true
 		}
 	}

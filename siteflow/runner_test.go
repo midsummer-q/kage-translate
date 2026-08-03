@@ -196,7 +196,7 @@ func TestResolveLayoutRejectsUnsafeRootsAndGitignoreComments(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, out := range []string{file, filepath.Join(root, ".kage", "nested"), filepath.VolumeName(root) + string(filepath.Separator)} {
+	for _, out := range []string{file, filepath.Join(root, ".kage", "nested"), filepath.Join(root, "_KAGE", "nested"), root + `\_kage`, filepath.VolumeName(root) + string(filepath.Separator)} {
 		if _, err := ResolveLayout(DefaultConfig("https://example.test", out)); err == nil {
 			t.Fatalf("accepted unsafe root %q", out)
 		}

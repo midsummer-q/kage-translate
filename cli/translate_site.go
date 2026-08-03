@@ -131,20 +131,21 @@ func defaultSiteOut(rawURL string) string {
 }
 func siteExit(code int, err error) error {
 	message := diagnostics.Redact(err.Error())
-	if strings.Contains(strings.ToLower(strings.ReplaceAll(message, "\\", "/")), ".kage/") {
+	if hasPrivateComponent(message) {
 		message = "命令执行失败；请查看公开报告了解详情"
 	}
 	return &ExitError{Code: code, Err: errors.New(message)}
 }
 func siteFailedCount(summary siteflow.Summary) int {
-	if n := len(summary.Failures); n > 0 {
-		return n
+	unique := make(map[string]struct{}, len(summary.Translation.Failed))
+	for _, relPath := range summary.Translation.Failed {
+		unique[relPath] = struct{}{}
 	}
-	return len(summary.Translation.Failed) + summary.Clone.Failed
+	return summary.Clone.Failed + len(unique)
 }
 func printSiteSummary(cmd *cobra.Command, publicOut string, summary siteflow.Summary) {
-	if publicOut != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", publicOut)
+	if output := safeConfiguredOutput(publicOut); output != "" {
+		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", output)
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "采集页面：%d  资源：%d  跳过：%d  失败：%d\n", summary.Clone.Pages, summary.Clone.Assets, summary.Clone.Skipped, summary.Clone.Failed)
 	fmt.Fprintf(cmd.OutOrStdout(), "翻译页面：%d  成功：%d  失败：%d  缓存命中：%d  API 请求：%d\n", len(summary.Translation.Selected), len(summary.Translation.Succeeded), len(summary.Translation.Failed), summary.Translation.CacheHits, summary.Translation.APIRequests)

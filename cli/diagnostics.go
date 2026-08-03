@@ -200,3 +200,21 @@ func hasRetryFailedAdvice(advice []string) bool {
 	}
 	return false
 }
+
+func safeConfiguredOutput(value string) string {
+	if value == "" || hasPrivateComponent(value) {
+		return ""
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	parts := strings.FieldsFunc(strings.ReplaceAll(value, "\\", "/"), func(r rune) bool { return r == '/' })
+	for _, part := range parts {
+		if part == "." || part == ".." {
+			return ""
+		}
+	}
+	return boundedTerminalText(diagnostics.Redact(value))
+}

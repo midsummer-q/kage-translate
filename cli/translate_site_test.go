@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+	"github.com/tamnd/kage/diagnostics"
 	"github.com/tamnd/kage/siteflow"
 	"github.com/tamnd/kage/translate"
 )
@@ -41,7 +43,7 @@ func TestTranslateSiteCommandValidatesBeforeNetworkOrKey(t *testing.T) {
 		runs++
 		return siteflow.Summary{}, nil
 	}
-	for _, args := range [][]string{{"not-a-url"}, {"https://example.test", "--out", ".kage"}, {"https://example.test", "--crawl-delay=-1s"}, {"https://example.test", "--workers", "-1"}} {
+	for _, args := range [][]string{{"not-a-url"}, {"https://example.test", "--out", ".kage"}, {"https://example.test", "--out", "_KAGE"}, {"https://example.test", "--out", `safe\_kage\nested`}, {"https://example.test", "--crawl-delay=-1s"}, {"https://example.test", "--workers", "-1"}} {
 		cmd := newTranslateSiteCmd()
 		cmd.SetArgs(args)
 		cmd.SetOut(&bytes.Buffer{})
@@ -109,6 +111,46 @@ func TestRenderSiteEventProgressSnapshots(t *testing.T) {
 		renderSiteEvent(&out, tt.event)
 		if !strings.Contains(out.String(), tt.want) {
 			t.Fatalf("missing %q in %q", tt.want, out.String())
+		}
+	}
+}
+
+func TestSiteFailedCountUsesUncappedCloneAndUniqueTranslationFailures(t *testing.T) {
+	summary := siteflow.Summary{Clone: siteflow.CloneSummary{Failed: 125}, Failures: make([]diagnostics.Failure, 100), Translation: translate.Report{Failed: []string{"a.html", "a.html", "b.html"}}}
+	if got := siteFailedCount(summary); got != 127 {
+		t.Fatalf("failure count = %d", got)
+	}
+}
+
+func TestTranslateSitePartialReportsUncappedFailureCount(t *testing.T) {
+	oldGetenv, oldRun := translationGetenv, runSiteFlow
+	defer func() { translationGetenv, runSiteFlow = oldGetenv, oldRun }()
+	translationGetenv = func(string) string { return "sk-do-not-print" }
+	runSiteFlow = func(context.Context, siteflow.Config, translate.Provider, func(siteflow.Event)) (siteflow.Summary, error) {
+		return siteflow.Summary{Clone: siteflow.CloneSummary{Failed: 125}, Failures: make([]diagnostics.Failure, 100)}, nil
+	}
+	cmd := newTranslateSiteCmd()
+	cmd.SetArgs([]string{"https://example.test"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if exitCode(err) != 2 || !strings.Contains(err.Error(), "125") {
+		t.Fatalf("partial result=%v", err)
+	}
+}
+
+func TestSiteSummarySuppressesPrivateOutputVariants(t *testing.T) {
+	for _, output := range []string{`.kage`, `_KAGE`, `safe\_kage\nested`, `safe/.KAGE/end`, "public-output"} {
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		printSiteSummary(cmd, output, siteflow.Summary{})
+		if output == "public-output" {
+			if !strings.Contains(out.String(), output) {
+				t.Fatalf("safe output omitted: %q", out.String())
+			}
+		} else if strings.Contains(out.String(), output) {
+			t.Fatalf("private output leaked: %q", out.String())
 		}
 	}
 }
