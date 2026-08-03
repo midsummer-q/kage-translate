@@ -396,6 +396,53 @@ func TestRunReportsProtectedMarkerMismatchAfterFallback(t *testing.T) {
 	}
 }
 
+func TestRunRetainsPageOutcomeWhenFailureSinkCannotPersist(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	writeTestFile(t, filepath.Join(source, "bad.html"), `<html><body><main><p>BAD</p></main></body></html>`)
+	writeTestFile(t, filepath.Join(source, "good.html"), `<html><body><main><p>GOOD</p></main></body></html>`)
+	cfg := DefaultConfig(source)
+	cfg.OutDir = filepath.Join(root, "out")
+	cfg.Workers = 1
+	cfg.FailureSink = failingSink{}
+	result, err := Run(context.Background(), cfg, &sinkFailureProvider{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(result.Report.Failed, []string{"bad.html"}) || !slices.Equal(result.Report.Succeeded, []string{"good.html"}) {
+		t.Fatalf("outcomes = %+v", result.Report)
+	}
+	detail := result.Report.Failures[0].Detail
+	if detail.Stage != diagnostics.StageValidate || detail.Code != "model_response_format_invalid" || detail.Subcode != ResponseNotJSON ||
+		detail.Cause != "api_key=[REDACTED]; diagnostic_write_failed" {
+		t.Fatalf("detail = %+v", detail)
+	}
+	if detail.Internal != nil || detail.DiagnosticPath != "" {
+		t.Fatalf("report leaked internal diagnostic data: %+v", detail)
+	}
+	state, stateErr := LoadRunState(cfg.OutDir)
+	if stateErr != nil || state.Pages["bad.html"].Status != StatusFailed {
+		t.Fatalf("state = %+v, err %v", state, stateErr)
+	}
+}
+
+func TestRunReportsPublicDiagnosticPathWithoutInternalData(t *testing.T) {
+	cfg := fixtureConfig(t, `<main><p>BAD</p></main>`)
+	cfg.FailureSink = diagnosticPathSink{}
+	result, err := Run(context.Background(), cfg, &sinkFailureProvider{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := result.Report.Failures[0].Detail
+	if detail.PublicReportPath != "public/report.json" || detail.DiagnosticPath != "" || detail.Internal != nil {
+		t.Fatalf("diagnostic paths = %+v", detail)
+	}
+	data, readErr := os.ReadFile(metadataPath(cfg.OutDir, "report.json"))
+	if readErr != nil || strings.Contains(string(data), "internal/report.json") || strings.Contains(string(data), "internal payload") {
+		t.Fatalf("serialized report = %q, err %v", data, readErr)
+	}
+}
+
 type fakeProvider struct {
 	mu        sync.Mutex
 	calls     int
@@ -404,6 +451,39 @@ type fakeProvider struct {
 
 type recordingSink struct {
 	failures []diagnostics.Failure
+}
+
+type failingSink struct{}
+
+func (failingSink) Record(diagnostics.Failure) (diagnostics.Failure, error) {
+	return diagnostics.Failure{}, fmt.Errorf("diagnostic persistence unavailable")
+}
+
+type diagnosticPathSink struct{}
+
+func (diagnosticPathSink) Record(failure diagnostics.Failure) (diagnostics.Failure, error) {
+	failure.PublicReportPath = "public/report.json"
+	failure.DiagnosticPath = "internal/report.json"
+	failure.Internal = &diagnostics.Internal{ResponseBody: "internal payload"}
+	return failure, nil
+}
+
+type sinkFailureProvider struct{}
+
+func (*sinkFailureProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	for _, segment := range segments {
+		if strings.Contains(segment.Text, "BAD") {
+			return BatchResult{APIRequests: 1}, &ProviderError{Kind: ProviderErrorResponseValidation, Failure: diagnostics.Failure{
+				Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Subcode: ResponseNotJSON,
+				Message: "model response format invalid", Cause: "api_key=sk-sensitive-sentinel", Internal: &diagnostics.Internal{ResponseBody: "internal payload"},
+			}}
+		}
+	}
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = segment.Text
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
 }
 
 func (sink *recordingSink) Record(failure diagnostics.Failure) (diagnostics.Failure, error) {

@@ -194,6 +194,9 @@ func (state *RunState) Transition(next PageState) error {
 
 // SaveReport sorts paths and atomically stores bounded, non-sensitive results.
 func SaveReport(root string, report Report) error {
+	if report.SchemaVersion != 0 && report.SchemaVersion != reportSchemaVersion {
+		return fmt.Errorf("translation report schema is incompatible")
+	}
 	report.SchemaVersion = reportSchemaVersion
 	if err := normalizeReport(&report); err != nil {
 		return err
@@ -220,6 +223,16 @@ func normalizeReport(report *Report) error {
 	}
 	report.Selected = sortedPaths(report.Selected)
 	report.Succeeded = sortedPaths(report.Succeeded)
+	failedSet := make(map[string]struct{}, len(report.Failed))
+	for _, rel := range report.Failed {
+		if !safeRelativePath(rel) {
+			return fmt.Errorf("translation report path is invalid")
+		}
+		if _, exists := failedSet[rel]; exists {
+			return fmt.Errorf("translation report failures are invalid")
+		}
+		failedSet[rel] = struct{}{}
+	}
 	report.Failed = sortedPaths(report.Failed)
 	for _, rel := range append(append(append([]string{}, report.Selected...), report.Succeeded...), report.Failed...) {
 		if !safeRelativePath(rel) {
@@ -228,10 +241,18 @@ func normalizeReport(report *Report) error {
 	}
 	for index := range report.Failures {
 		failure := &report.Failures[index]
-		if !safeRelativePath(failure.RelPath) || failure.Detail.Stage == "" || strings.TrimSpace(failure.Detail.Code) == "" {
+		if !safeRelativePath(failure.RelPath) || failure.Detail.RelPath != failure.RelPath ||
+			failure.Detail.Stage == "" || strings.TrimSpace(failure.Detail.Code) == "" {
 			return fmt.Errorf("translation report failure is invalid")
 		}
+		if _, exists := failedSet[failure.RelPath]; !exists {
+			return fmt.Errorf("translation report failures are invalid")
+		}
+		delete(failedSet, failure.RelPath)
 		failure.Detail = redactReportFailure(failure.Detail)
+	}
+	if len(failedSet) != 0 {
+		return fmt.Errorf("translation report failures are invalid")
 	}
 	sort.Slice(report.Failures, func(i, j int) bool { return report.Failures[i].RelPath < report.Failures[j].RelPath })
 	return nil

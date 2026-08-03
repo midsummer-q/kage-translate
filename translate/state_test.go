@@ -270,9 +270,12 @@ func TestReportSortsPathsAndOmitsSensitiveContent(t *testing.T) {
 	sourceText := "private source prose"
 	translatedText := "private translated prose"
 	report := Report{
-		Selected:    []string{"z.html", "a.html"},
-		Succeeded:   []string{"z.html", "a.html"},
-		Failed:      []string{"m.html"},
+		Selected:  []string{"z.html", "a.html"},
+		Succeeded: []string{"z.html", "a.html"},
+		Failed:    []string{"m.html"},
+		Failures: []PageFailure{{RelPath: "m.html", Detail: diagnostics.Failure{
+			RelPath: "m.html", Stage: diagnostics.StageValidate, Code: "model_response_format_invalid",
+		}}},
 		CacheHits:   2,
 		APIRequests: 1,
 	}
@@ -314,9 +317,9 @@ func TestReportSchema2RoundTripAndCompatibility(t *testing.T) {
 		Failed:        []string{"b/index.html", "a/index.html"},
 		Failures: []PageFailure{
 			{RelPath: "b/index.html", Detail: diagnostics.Failure{
-				Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Message: "api_key=sk-sensitive-sentinel", Internal: &diagnostics.Internal{ResponseBody: "private source prose"},
+				RelPath: "b/index.html", Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Message: "api_key=sk-sensitive-sentinel", Internal: &diagnostics.Internal{ResponseBody: "private source prose"},
 			}},
-			{RelPath: "a/index.html", Detail: diagnostics.Failure{Stage: diagnostics.StageValidate, Code: "model_response_format_invalid"}},
+			{RelPath: "a/index.html", Detail: diagnostics.Failure{RelPath: "a/index.html", Stage: diagnostics.StageValidate, Code: "model_response_format_invalid"}},
 		},
 	}
 	if err := SaveReport(root, report); err != nil {
@@ -352,6 +355,50 @@ func TestReportSchema2RoundTripAndCompatibility(t *testing.T) {
 	}
 	if _, _, err := LoadReport(root); err == nil {
 		t.Fatal("oversized report was accepted")
+	}
+}
+
+func TestLoadReportRejectsFailureMappingMismatches(t *testing.T) {
+	root := t.TempDir()
+	validFailure := func(rel string) PageFailure {
+		return PageFailure{RelPath: rel, Detail: diagnostics.Failure{
+			RelPath: rel, Stage: diagnostics.StageValidate, Code: "model_response_format_invalid",
+		}}
+	}
+	cases := []struct {
+		name   string
+		report Report
+	}{
+		{name: "missing", report: Report{SchemaVersion: reportSchemaVersion, Failed: []string{"b.html"}}},
+		{name: "extra", report: Report{SchemaVersion: reportSchemaVersion, Failed: []string{"b.html"}, Failures: []PageFailure{validFailure("a.html")}}},
+		{name: "duplicate", report: Report{SchemaVersion: reportSchemaVersion, Failed: []string{"b.html"}, Failures: []PageFailure{validFailure("b.html"), validFailure("b.html")}}},
+		{name: "nested mismatch", report: Report{SchemaVersion: reportSchemaVersion, Failed: []string{"b.html"}, Failures: []PageFailure{{
+			RelPath: "b.html", Detail: diagnostics.Failure{RelPath: "a.html", Stage: diagnostics.StageValidate, Code: "model_response_format_invalid"},
+		}}}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if err := writeMetadataJSON(root, "report.json", maxReportBytes, testCase.report); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := LoadReport(root); err == nil {
+				t.Fatalf("LoadReport accepted %s failure mapping", testCase.name)
+			}
+		})
+	}
+}
+
+func TestSaveReportOwnsZeroSchemaAndRejectsOtherVersions(t *testing.T) {
+	root := t.TempDir()
+	if err := SaveReport(root, Report{}); err != nil {
+		t.Fatalf("SaveReport zero schema: %v", err)
+	}
+	loaded, exists, err := LoadReport(root)
+	if err != nil || !exists || loaded.SchemaVersion != reportSchemaVersion {
+		t.Fatalf("saved zero schema = %#v, exists %v, err %v", loaded, exists, err)
+	}
+	if err := SaveReport(root, Report{SchemaVersion: stateSchemaVersion}); err == nil {
+		t.Fatal("SaveReport accepted a non-v2 schema")
 	}
 }
 

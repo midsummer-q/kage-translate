@@ -425,6 +425,7 @@ func (runner *runCoordinator) failPage(page Page, failure diagnostics.Failure, o
 		}
 	}
 	failure.Internal = nil
+	failure.DiagnosticPath = ""
 	runner.stateMu.Lock()
 	defer runner.stateMu.Unlock()
 	next := PageState{
