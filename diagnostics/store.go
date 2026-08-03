@@ -1,0 +1,258 @@
+package diagnostics
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	maxPublicRecord   = 1 << 20
+	maxInternalRecord = 16 << 20
+)
+
+type Store struct {
+	PublicRoot   string
+	InternalRoot string
+	Now          func() time.Time
+}
+
+type internalRecord struct {
+	Failure  Failure            `json:"failure"`
+	Internal *persistedInternal `json:"internal,omitempty"`
+}
+
+type persistedInternal struct {
+	CauseChain   []string          `json:"cause_chain,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	ResponseBody json.RawMessage   `json:"response_body,omitempty"`
+}
+
+// Record atomically stores redacted public and internal forms of a failure.
+func (s *Store) Record(f Failure) (Failure, error) {
+	if s.PublicRoot == "" || s.InternalRoot == "" {
+		return Failure{}, errors.New("diagnostic roots are required")
+	}
+	if Redact(s.PublicRoot) != s.PublicRoot || Redact(s.InternalRoot) != s.InternalRoot {
+		return Failure{}, errors.New("diagnostic roots must not contain credentials")
+	}
+	if err := secureMkdirAll(s.PublicRoot); err != nil {
+		return Failure{}, err
+	}
+	if err := secureMkdirAll(s.InternalRoot); err != nil {
+		return Failure{}, err
+	}
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	if f.Time.IsZero() {
+		f.Time = now().UTC()
+	}
+	f = sanitizeFailure(f)
+
+	name := recordName(f)
+	publicPath := filepath.Join(s.PublicRoot, name)
+	internalPath := filepath.Join(s.InternalRoot, name)
+	f.PublicReportPath = publicPath
+	f.DiagnosticPath = internalPath
+
+	publicFailure := f
+	publicFailure.Internal = nil
+	publicJSON, err := marshalBounded(publicFailure, maxPublicRecord)
+	if err != nil {
+		return Failure{}, err
+	}
+	internalJSON, err := marshalBounded(internalRecord{Failure: publicFailure, Internal: persistInternal(f.Internal)}, maxInternalRecord)
+	if err != nil {
+		return Failure{}, err
+	}
+	if err := writeAtomic(s.InternalRoot, name, internalJSON); err != nil {
+		return Failure{}, err
+	}
+	if err := writeAtomic(s.PublicRoot, name, publicJSON); err != nil {
+		return Failure{}, err
+	}
+	return f, nil
+}
+
+func sanitizeFailure(f Failure) Failure {
+	f.RunID = Redact(f.RunID)
+	f.URL = Redact(f.URL)
+	f.RelPath = Redact(f.RelPath)
+	f.Code = Redact(f.Code)
+	f.Subcode = Redact(f.Subcode)
+	f.Message = Redact(f.Message)
+	f.Cause = Redact(f.Cause)
+	f.ResponsePreview = Preview(f.ResponsePreview, 1024)
+	f.Advice = redactStrings(f.Advice)
+	for i := range f.Attempts {
+		f.Attempts[i].Action = Redact(f.Attempts[i].Action)
+		f.Attempts[i].Outcome = Redact(f.Attempts[i].Outcome)
+	}
+	if f.Internal != nil {
+		f.Internal = &Internal{
+			CauseChain:   redactStrings(f.Internal.CauseChain),
+			Headers:      redactMap(f.Internal.Headers),
+			ResponseBody: Redact(f.Internal.ResponseBody),
+		}
+	}
+	return f
+}
+
+func redactStrings(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	result := make([]string, len(values))
+	for i, value := range values {
+		result[i] = Redact(value)
+	}
+	return result
+}
+
+func redactMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	result := make(map[string]string, len(values))
+	for key, value := range values {
+		redactedKey := Redact(key)
+		if sensitiveFieldPattern.MatchString(key) {
+			result[redactedKey] = "[REDACTED]"
+			continue
+		}
+		result[redactedKey] = Redact(value)
+	}
+	return result
+}
+
+func persistInternal(value *Internal) *persistedInternal {
+	if value == nil {
+		return nil
+	}
+	body := json.RawMessage("null")
+	if value.ResponseBody != "" {
+		if json.Valid([]byte(value.ResponseBody)) {
+			body = json.RawMessage(value.ResponseBody)
+		} else {
+			encoded, _ := json.Marshal(value.ResponseBody)
+			body = encoded
+		}
+	}
+	return &persistedInternal{
+		CauseChain:   value.CauseChain,
+		Headers:      value.Headers,
+		ResponseBody: body,
+	}
+}
+
+func recordName(f Failure) string {
+	return strings.Join([]string{
+		safePathPart(f.RunID),
+		f.Time.UTC().Format("20060102T150405.000000000Z"),
+		safePathPart(string(f.Stage)),
+		safePathPart(f.Code),
+	}, "-") + ".json"
+}
+
+func safePathPart(value string) string {
+	if value == "" {
+		return "unknown"
+	}
+	var out strings.Builder
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			out.WriteRune(r)
+		} else {
+			out.WriteByte('_')
+		}
+	}
+	if out.Len() == 0 {
+		return "unknown"
+	}
+	return out.String()
+}
+
+func marshalBounded(value any, maxBytes int) ([]byte, error) {
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal diagnostic record: %w", err)
+	}
+	if len(encoded) > maxBytes {
+		return nil, errors.New("diagnostic record exceeds size limit")
+	}
+	return append(encoded, '\n'), nil
+}
+
+func writeAtomic(root, name string, data []byte) (err error) {
+	if err := secureMkdirAll(root); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(root, ".diagnostic-*")
+	if err != nil {
+		return fmt.Errorf("create diagnostic temp file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(temp.Name())
+		}
+	}()
+	if err = temp.Chmod(0o600); err != nil {
+		_ = temp.Close()
+		return fmt.Errorf("set diagnostic permissions: %w", err)
+	}
+	if _, err = temp.Write(data); err != nil {
+		_ = temp.Close()
+		return fmt.Errorf("write diagnostic record: %w", err)
+	}
+	if err = temp.Sync(); err != nil {
+		_ = temp.Close()
+		return fmt.Errorf("sync diagnostic record: %w", err)
+	}
+	if err = temp.Close(); err != nil {
+		return fmt.Errorf("close diagnostic record: %w", err)
+	}
+	if err = os.Rename(temp.Name(), filepath.Join(root, name)); err != nil {
+		return fmt.Errorf("rename diagnostic record: %w", err)
+	}
+	return nil
+}
+
+func secureMkdirAll(root string) error {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve diagnostic root: %w", err)
+	}
+	volume := filepath.VolumeName(abs)
+	remainder := strings.TrimPrefix(abs, volume)
+	current := volume
+	if strings.HasPrefix(remainder, string(filepath.Separator)) {
+		current += string(filepath.Separator)
+	}
+	for _, part := range strings.FieldsFunc(remainder, func(r rune) bool { return r == filepath.Separator || r == '/' || r == '\\' }) {
+		current = filepath.Join(current, part)
+		info, statErr := os.Lstat(current)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			if err := os.Mkdir(current, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("create diagnostic directory: %w", err)
+			}
+			info, statErr = os.Lstat(current)
+		}
+		if statErr != nil {
+			return fmt.Errorf("inspect diagnostic directory: %w", statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("diagnostic root contains a symlink")
+		}
+		if !info.IsDir() {
+			return errors.New("diagnostic root component is not a directory")
+		}
+	}
+	return nil
+}
