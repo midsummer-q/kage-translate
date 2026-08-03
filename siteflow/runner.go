@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,10 +34,23 @@ type Summary struct {
 	RunID         string                `json:"run_id"`
 	URL           string                `json:"url"`
 	OutDir        string                `json:"out_dir"`
-	Clone         clone.Result          `json:"clone"`
+	Clone         CloneSummary          `json:"clone"`
 	Translation   translate.Report      `json:"translation"`
 	Failures      []diagnostics.Failure `json:"failures,omitempty"`
 	Cancelled     bool                  `json:"cancelled"`
+}
+
+// CloneSummary is the public, path-free accounting projection of clone.Result.
+type CloneSummary struct {
+	Pages, PagePaths, PagesLinked, Assets, AssetSkipped int64
+	PageErrors, AssetErrors, Skipped                    int64
+}
+
+type workflowMarker struct {
+	SchemaVersion int          `json:"schema_version"`
+	URL           string       `json:"url"`
+	Clone         CloneSummary `json:"clone"`
+	Complete      bool         `json:"complete"`
 }
 
 // Run captures a site in .kage, translates the private mirror, and publishes
@@ -81,16 +96,22 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	applyCloneOverrides(&cloneCfg, cfg.Overrides)
 	cloneCfg.Emit = func(event clone.Event) { emitCloneEvent(emit, event) }
 
-	cloneResult, cloneErr := clone.New(seed, cloneCfg, nil).Run(ctx)
-	summary.Clone = cloneResult
+	cloneResult := clone.Result{}
+	cloneErr := error(nil)
+	if marker, complete := loadWorkflowMarker(layout.MarkerPath, seed.String()); complete {
+		summary.Clone = marker.Clone
+	} else {
+		cloneResult, cloneErr = clone.New(seed, cloneCfg, nil).Run(ctx)
+		summary.Clone = publicCloneSummary(cloneResult)
+	}
 	if cloneErr == nil && hasRetryableCloneFailure(cloneResult) {
 		retryCfg := cloneCfg
 		retryCfg.Workers = 1
 		retryCfg.BrowserPages = 1
 		cloneResult, cloneErr = clone.New(seed, retryCfg, nil).Run(ctx)
-		summary.Clone = cloneResult
+		summary.Clone = publicCloneSummary(cloneResult)
 	}
-	summary.Failures = summaryFailures(summary.Clone, translate.Report{})
+	summary.Failures = summaryFailures(seed, cloneCfg, cloneResult, translate.Report{})
 	if cloneErr != nil {
 		summary.Cancelled = errors.Is(cloneErr, context.Canceled) || ctx.Err() != nil
 		if saveErr := saveSummary(layout.SummaryPath, summary); saveErr != nil {
@@ -130,7 +151,7 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	}
 	translationResult, translateErr := translate.Run(ctx, translateCfg, provider, func(event translate.Event) { emitTranslateEvent(emit, event) })
 	summary.Translation = translationResult.Report
-	summary.Failures = summaryFailures(summary.Clone, summary.Translation)
+	summary.Failures = summaryFailures(seed, cloneCfg, cloneResult, summary.Translation)
 	if translateErr != nil {
 		summary.Cancelled = errors.Is(translateErr, context.Canceled) || ctx.Err() != nil || translationResult.Report.Cancelled
 		if saveErr := saveSummary(layout.SummaryPath, summary); saveErr != nil {
@@ -145,10 +166,19 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	for _, rel := range summary.Translation.Failed {
 		failed[rel] = true
 	}
+	for _, rel := range cloneFailurePaths(seed, cloneCfg, cloneResult) {
+		failed[rel] = true
+	}
 	if err := publishMirror(layout.TranslatedRoot, layout.PublicRoot, failed); err != nil {
 		return summary, err
 	}
-	return finishRun(layout, summary, emit)
+	result, err := finishRun(layout, summary, emit)
+	if err == nil && len(cloneResult.Failures) == 0 {
+		if markerErr := saveWorkflowMarker(layout.MarkerPath, workflowMarker{SchemaVersion: 1, URL: seed.String(), Clone: summary.Clone, Complete: true}); markerErr != nil {
+			return result, markerErr
+		}
+	}
+	return result, err
 }
 
 func finishRun(layout Layout, summary Summary, emit func(Event)) (Summary, error) {
@@ -250,11 +280,20 @@ func currentProfile(profile Profile, exists bool, host, sourceEntry string) (Pro
 }
 
 func refreshProfile(path, host string, cloneCfg clone.Config, sourceEntry string, decisions []translate.ScopeDecision) error {
+	if len(decisions) == 0 {
+		return nil
+	}
 	document, err := parseSourceDocument(sourceEntry)
 	if err != nil {
 		return nil
 	}
-	return SaveProfile(path, BuildProfile(host, cloneCfg.ScopePrefix, cloneCfg.PageMode, document, decisions))
+	profile := BuildProfile(host, cloneCfg.ScopePrefix, cloneCfg.PageMode, document, decisions)
+	if profile.ContentRule.Kind == "" {
+		if _, exists, loadErr := LoadProfile(path); loadErr == nil && exists {
+			return nil
+		}
+	}
+	return SaveProfile(path, profile)
 }
 
 func parseSourceDocument(path string) (*html.Node, error) {
@@ -270,15 +309,72 @@ func parseSourceDocument(path string) (*html.Node, error) {
 	return html.Parse(file)
 }
 
-func summaryFailures(cloneResult clone.Result, report translate.Report) []diagnostics.Failure {
+func summaryFailures(seed *url.URL, cfg clone.Config, cloneResult clone.Result, report translate.Report) []diagnostics.Failure {
 	failures := make([]diagnostics.Failure, 0, len(cloneResult.Failures)+len(report.Failures))
 	for _, failure := range cloneResult.Failures {
-		failures = append(failures, publicSummaryFailure(failure.Detail))
+		if rel, ok := cloneFailurePath(seed, cfg, failure); ok {
+			detail := failure.Detail
+			detail.RelPath = rel
+			failures = append(failures, publicSummaryFailure(detail))
+		}
 	}
 	for _, failure := range report.Failures {
 		failures = append(failures, publicSummaryFailure(failure.Detail))
 	}
-	return failures
+	sort.Slice(failures, func(i, j int) bool { return failureKey(failures[i]) < failureKey(failures[j]) })
+	return uniqueFailures(failures)
+}
+
+func publicCloneSummary(result clone.Result) CloneSummary {
+	return CloneSummary{Pages: result.Pages, PagePaths: result.PagePaths, PagesLinked: result.PagesLinked, Assets: result.Assets, AssetSkipped: result.AssetSkipped, PageErrors: result.PageErrors, AssetErrors: result.AssetErrors, Skipped: result.Skipped}
+}
+func failureKey(f diagnostics.Failure) string {
+	return strings.Join([]string{f.RelPath, f.URL, string(f.Stage), f.Code, f.Subcode}, "\x00")
+}
+func uniqueFailures(in []diagnostics.Failure) []diagnostics.Failure {
+	out := in[:0]
+	last := ""
+	for _, f := range in {
+		key := failureKey(f)
+		if key != last {
+			out = append(out, f)
+			last = key
+		}
+	}
+	return out
+}
+
+func cloneFailurePaths(seed *url.URL, cfg clone.Config, result clone.Result) []string {
+	paths := make([]string, 0, len(result.Failures))
+	for _, failure := range result.Failures {
+		if rel, ok := cloneFailurePath(seed, cfg, failure); ok {
+			paths = append(paths, rel)
+		}
+	}
+	sort.Strings(paths)
+	return uniquePaths(paths)
+}
+func cloneFailurePath(seed *url.URL, cfg clone.Config, failure clone.Failure) (string, bool) {
+	if failure.Kind != "page" {
+		return "", false
+	}
+	value, err := urlx.Normalize(nil, failure.URL)
+	if err != nil || !urlx.InScope(seed, value, urlx.ScopeConfig{IncludeSubdomains: cfg.IncludeSubdomains, ScopePrefix: cfg.ScopePrefix, ExcludePaths: cfg.ExcludePaths}) || !urlx.LikelyPage(value) {
+		return "", false
+	}
+	rel := urlx.LocalPath(seed.Hostname(), value, urlx.Page, cfg.Reserved)
+	return rel, safePublishPath(filepath.FromSlash(rel))
+}
+func uniquePaths(in []string) []string {
+	out := in[:0]
+	last := ""
+	for _, item := range in {
+		if item != last {
+			out = append(out, item)
+			last = item
+		}
+	}
+	return out
 }
 
 func publicSummaryFailure(failure diagnostics.Failure) diagnostics.Failure {
@@ -304,4 +400,23 @@ func saveSummary(path string, summary Summary) error {
 		return err
 	}
 	return atomicWrite(path, append(encoded, '\n'))
+}
+
+func loadWorkflowMarker(path, wantURL string) (workflowMarker, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return workflowMarker{}, false
+	}
+	var marker workflowMarker
+	if json.Unmarshal(data, &marker) != nil || marker.SchemaVersion != 1 || !marker.Complete || marker.URL != wantURL {
+		return workflowMarker{}, false
+	}
+	return marker, true
+}
+func saveWorkflowMarker(path string, marker workflowMarker) error {
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, append(data, '\n'))
 }

@@ -75,6 +75,10 @@ func (s *Store) Record(f Failure) (Failure, error) {
 
 	publicFailure := f
 	publicFailure.Internal = nil
+	// The internal path is a private-workspace capability and must never be
+	// serialized into a public report. Keep it on f for the caller and the
+	// private record below.
+	publicFailure.DiagnosticPath = ""
 	publicJSON, err := marshalBounded(publicFailure, maxPublicRecord)
 	if err != nil {
 		return Failure{}, err

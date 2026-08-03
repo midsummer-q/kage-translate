@@ -21,6 +21,7 @@ type Layout struct {
 	ReportErrorsRoot string
 	ProfilePath      string
 	SummaryPath      string
+	MarkerPath       string
 }
 
 // ResolveLayout validates the output root before deriving every workflow path.
@@ -41,6 +42,7 @@ func ResolveLayout(cfg Config) (Layout, error) {
 		ReportErrorsRoot: filepath.Join(root, "reports", "errors"),
 		ProfilePath:      filepath.Join(internal, "site-profile.json"),
 		SummaryPath:      filepath.Join(root, "reports", "summary.json"),
+		MarkerPath:       filepath.Join(internal, "workflow.json"),
 	}, nil
 }
 
@@ -141,16 +143,19 @@ func updateGitignore(root string) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("workflow gitignore could not be read")
 	}
-	if strings.Count(string(data), "/.kage/") == 1 {
+	const start = "# >>> kage private workflow >>>"
+	const end = "# <<< kage private workflow <<<"
+	managed := start + "\n/.kage/\n" + end + "\n"
+	if strings.Count(string(data), managed) == 1 {
 		return nil
 	}
-	if strings.Count(string(data), "/.kage/") > 1 {
+	if strings.Contains(string(data), start) || strings.Contains(string(data), end) {
 		return fmt.Errorf("workflow gitignore has duplicate private entries")
 	}
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		data = append(data, '\n')
 	}
-	data = append(data, []byte("\n# Kage private workflow data\n/.kage/\n")...)
+	data = append(data, []byte("\n"+managed)...)
 	temporary, err := os.CreateTemp(root, ".gitignore-*.tmp")
 	if err != nil {
 		return fmt.Errorf("workflow gitignore could not be staged")

@@ -92,6 +92,15 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	if fileExists(filepath.Join(cfg.OutDir, "_kage", "translate", "state.json")) {
 		t.Fatal("published private translation metadata")
 	}
+	summaryJSON, err := os.ReadFile(filepath.Join(cfg.OutDir, "reports", "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{layout.SourceRoot, layout.TranslatedRoot, layout.DiagnosticsRoot, `"out_dir": "` + layout.SourceRoot} {
+		if strings.Contains(string(summaryJSON), private) {
+			t.Fatalf("public summary leaked %q: %s", private, summaryJSON)
+		}
+	}
 	if len(events) == 0 || events[len(events)-1].Phase != "complete" {
 		t.Fatalf("events=%+v", events)
 	}
@@ -99,12 +108,12 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 
 func TestRunResumesCaptureAndTranslationWithoutFreshRequests(t *testing.T) {
 	var mu sync.Mutex
-	pageRequests := 0
+	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
 		if r.URL.Path == "/" {
-			mu.Lock()
-			pageRequests++
-			mu.Unlock()
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte(`<html><body><main><h1>Hello</h1><p>This static page has enough useful source text to remain a static capture in automatic mode.</p></main></body></html>`))
 			return
@@ -122,8 +131,16 @@ func TestRunResumesCaptureAndTranslationWithoutFreshRequests(t *testing.T) {
 	firstCalls := provider.calls
 	provider.mu.Unlock()
 	mu.Lock()
-	firstRequests := pageRequests
+	firstRequests := requests
 	mu.Unlock()
+	layout, err := ResolveLayout(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileBefore, err := os.ReadFile(layout.ProfilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Run(context.Background(), cfg, provider, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -131,13 +148,87 @@ func TestRunResumesCaptureAndTranslationWithoutFreshRequests(t *testing.T) {
 	secondCalls := provider.calls
 	provider.mu.Unlock()
 	mu.Lock()
-	secondRequests := pageRequests
+	secondRequests := requests
 	mu.Unlock()
 	if secondCalls != firstCalls {
 		t.Fatalf("provider calls %d -> %d", firstCalls, secondCalls)
 	}
 	if secondRequests != firstRequests {
-		t.Fatalf("static requests %d -> %d", firstRequests, secondRequests)
+		t.Fatalf("clone policy/page requests %d -> %d", firstRequests, secondRequests)
+	}
+	profileAfter, err := os.ReadFile(layout.ProfilePath)
+	if err != nil || string(profileBefore) != string(profileAfter) {
+		t.Fatalf("profile changed: %q -> %q, err=%v", profileBefore, profileAfter, err)
+	}
+}
+
+func TestResolveLayoutRejectsUnsafeRootsAndGitignoreComments(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{file, filepath.Join(root, ".kage", "nested"), filepath.VolumeName(root) + string(filepath.Separator)} {
+		if _, err := ResolveLayout(DefaultConfig("https://example.test", out)); err == nil {
+			t.Fatalf("accepted unsafe root %q", out)
+		}
+	}
+	out := filepath.Join(root, "out")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, ".gitignore"), []byte("# user comment /.kage/\nuser-entry\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := ResolveLayout(DefaultConfig("https://example.test", out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureLayout(layout); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureLayout(layout); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(out, ".gitignore"))
+	if strings.Count(string(data), "# >>> kage private workflow >>>\n/.kage/\n# <<< kage private workflow <<<\n") != 1 || !strings.Contains(string(data), "user-entry") {
+		t.Fatalf("gitignore=%q", data)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(out, link); err == nil {
+		if _, err := ResolveLayout(DefaultConfig("https://example.test", link)); err == nil {
+			t.Fatal("accepted symlink output")
+		}
+	} else {
+		t.Logf("symlink test skipped: %v", err)
+	}
+}
+
+func TestPublishMirrorExcludesCaseVariantInternalAndReportRoots(t *testing.T) {
+	root := t.TempDir()
+	staging, public := filepath.Join(root, "staging"), filepath.Join(root, "public")
+	for _, rel := range []string{"Reports/hidden.html", "REPORTS/hidden.html", "_KAGE/hidden.html", ".KAGE/hidden.html", "ok/index.html"} {
+		path := filepath.Join(staging, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(rel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(public, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishMirror(staging, public, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(filepath.Join(public, "ok", "index.html")) {
+		t.Fatal("missing public file")
+	}
+	for _, rel := range []string{"Reports/hidden.html", "REPORTS/hidden.html", "_KAGE/hidden.html", ".KAGE/hidden.html"} {
+		if fileExists(filepath.Join(public, filepath.FromSlash(rel))) {
+			t.Fatalf("published internal %s", rel)
+		}
 	}
 }
 

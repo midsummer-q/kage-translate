@@ -37,7 +37,7 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		relSlash := filepath.ToSlash(rel)
 		first := strings.SplitN(relSlash, "/", 2)[0]
 		if entry.IsDir() {
-			if first == "_kage" || first == "reports" {
+			if excludedPublicTopLevel(first) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -46,7 +46,7 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		if err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("translated staging contained a non-regular file")
 		}
-		if first == "_kage" || first == "reports" || failed[relSlash] {
+		if excludedPublicTopLevel(first) || failed[relSlash] {
 			return nil
 		}
 		return atomicCopy(path, filepath.Join(publicRoot, rel))
@@ -73,6 +73,10 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+func excludedPublicTopLevel(name string) bool {
+	return strings.EqualFold(name, ".kage") || strings.EqualFold(name, "_kage") || strings.EqualFold(name, "reports")
 }
 
 func ensureExistingRealDir(path string) error {

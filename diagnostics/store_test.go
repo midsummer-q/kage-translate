@@ -44,6 +44,34 @@ func TestStoreWritesPublicAndInternalDiagnosticsWithoutSecrets(t *testing.T) {
 	}
 }
 
+func TestStorePublicJSONOmitsPrivateDiagnosticPathAndInternalDetail(t *testing.T) {
+	root := t.TempDir()
+	store := Store{
+		PublicRoot:   filepath.Join(root, "reports", "errors"),
+		InternalRoot: filepath.Join(root, ".kage", "diagnostics"),
+	}
+	saved, err := store.Record(Failure{
+		RunID: "run", Stage: StageValidate, Code: "invalid", Message: "invalid",
+		Internal: &Internal{ResponseBody: `{"private":"detail"}`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := os.ReadFile(saved.PublicReportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{saved.DiagnosticPath, store.InternalRoot, ".kage", `"diagnostic_path"`, `"internal"`} {
+		if bytes.Contains(bytes.ToLower(public), bytes.ToLower([]byte(private))) {
+			t.Fatalf("public diagnostic leaked %q: %s", private, public)
+		}
+	}
+	internal, err := os.ReadFile(saved.DiagnosticPath)
+	if err != nil || !bytes.Contains(internal, []byte("detail")) {
+		t.Fatalf("internal=%q err=%v", internal, err)
+	}
+}
+
 func TestStoreRejectsSymlinkedDiagnosticRoot(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "target")
