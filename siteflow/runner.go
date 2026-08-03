@@ -342,7 +342,14 @@ func counterInt(value int64) int {
 	return int(value)
 }
 func failureKey(f diagnostics.Failure) string {
-	return strings.Join([]string{f.RelPath, f.URL, string(f.Stage), f.Code, f.Subcode}, "\x00")
+	// JSON is the public failure representation. It therefore provides one
+	// deterministic total ordering and equality key for every emitted public
+	// field, while diagnostics.Failure.Internal remains excluded by json:"-".
+	encoded, err := json.Marshal(f)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
 }
 func uniqueFailures(in []diagnostics.Failure) []diagnostics.Failure {
 	out := in[:0]

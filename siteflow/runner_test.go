@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tamnd/kage/browser"
 	"github.com/tamnd/kage/clone"
@@ -266,13 +267,39 @@ func TestPublishMirrorRemovesOnlyVerifiedInScopeCaptureFailure(t *testing.T) {
 func TestSummaryFailuresAreSortedDeduplicatedAndByteStable(t *testing.T) {
 	seed, _ := urlx.ParseSeed("https://example.test/")
 	cfg := clone.DefaultConfig()
-	cloneResult := clone.Result{Failures: []clone.Failure{{Kind: "page", URL: "https://example.test/b", Detail: diagnostics.Failure{Stage: diagnostics.StageRender, Code: "z"}}, {Kind: "page", URL: "https://example.test/a", Detail: diagnostics.Failure{Stage: diagnostics.StageRender, Code: "a"}}, {Kind: "page", URL: "https://example.test/a", Detail: diagnostics.Failure{Stage: diagnostics.StageRender, Code: "a"}}}}
-	report := translate.Report{Failures: []translate.PageFailure{{RelPath: "a/index.html", Detail: diagnostics.Failure{RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "b"}}, {RelPath: "a/index.html", Detail: diagnostics.Failure{RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "b"}}}}
-	first, second := summaryFailures(seed, cfg, cloneResult, report), summaryFailures(seed, cfg, cloneResult, report)
-	a, _ := json.Marshal(Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: first})
-	b, _ := json.Marshal(Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: second})
-	if string(a) != string(b) || len(first) != 3 || failureKey(first[0]) > failureKey(first[1]) {
-		t.Fatalf("failures=%+v bytes=%s/%s", first, a, b)
+	firstFailure := diagnostics.Failure{RunID: "run", Time: time.Date(2026, 8, 3, 1, 2, 3, 0, time.UTC), URL: "https://example.test/a?attempt=one", RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "same", Subcode: "same", Message: "first message", Cause: "first cause", HTTPStatus: 400, ResponseLength: 7, ResponsePreview: "first preview", Retryable: true, Attempts: []diagnostics.Attempt{{Action: "request", Outcome: "first", Count: 1}}, Advice: []string{"first advice"}}
+	secondFailure := diagnostics.Failure{RunID: "run", Time: time.Date(2026, 8, 3, 1, 2, 4, 0, time.UTC), URL: "https://example.test/a?attempt=two", RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "same", Subcode: "same", Message: "second message", Cause: "second cause", HTTPStatus: 429, ResponseLength: 8, ResponsePreview: "second preview", Retryable: false, Attempts: []diagnostics.Attempt{{Action: "request", Outcome: "second", Count: 2}}, Advice: []string{"second advice"}}
+	duplicate := firstFailure
+	duplicate.Internal = &diagnostics.Internal{ResponseBody: "private and never public"}
+	cloneResult := clone.Result{Failures: []clone.Failure{{Kind: "page", URL: "https://example.test/a", Detail: firstFailure}, {Kind: "page", URL: "https://example.test/a", Detail: duplicate}}}
+	report := translate.Report{Failures: []translate.PageFailure{{RelPath: "a/index.html", Detail: secondFailure}}}
+	first := summaryFailures(seed, cfg, cloneResult, report)
+	second := summaryFailures(seed, cfg, clone.Result{Failures: []clone.Failure{{Kind: "page", URL: "https://example.test/a", Detail: duplicate}, {Kind: "page", URL: "https://example.test/a", Detail: firstFailure}}}, translate.Report{Failures: []translate.PageFailure{{RelPath: "a/index.html", Detail: secondFailure}}})
+	if len(first) != 2 || len(second) != 2 {
+		t.Fatalf("only exact public duplicates must dedupe: first=%+v second=%+v", first, second)
+	}
+	for index := range first {
+		if failureKey(first[index]) != failureKey(second[index]) {
+			t.Fatalf("permuted failures changed order: first=%+v second=%+v", first, second)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "summary.json")
+	if err := saveSummary(path, Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: first}); err != nil {
+		t.Fatal(err)
+	}
+	firstBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSummary(path, Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: second}); err != nil {
+		t.Fatal(err)
+	}
+	secondBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(firstBytes) != string(secondBytes) {
+		t.Fatalf("permuted saves differ:\n%s\n%s", firstBytes, secondBytes)
 	}
 }
 
@@ -324,9 +351,9 @@ func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		switch r.URL.Path {
 		case "/":
-			_, _ = w.Write([]byte(`<html><body><main><p>This root has enough static prose to be captured safely and links onward.</p><a href="/two">two</a></main></body></html>`))
+			_, _ = w.Write([]byte(`<html><body><main><p>ROOT_UNIQUE: This root has enough static prose to be captured safely and links onward.</p><a href="/two">two</a></main></body></html>`))
 		case "/two":
-			_, _ = w.Write([]byte(`<html><body><main><p>This second page has enough static prose to be captured safely too.</p></main></body></html>`))
+			_, _ = w.Write([]byte(`<html><body><main><p>TWO_UNIQUE: This second page has enough static prose to be captured safely too.</p></main></body></html>`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -341,16 +368,41 @@ func TestRunCancellationThenResumeReusesCompletedTranslation(t *testing.T) {
 	cfg.Overrides.BatchSize = 1
 	firstProvider := &cancelAfterProvider{cancel: cancel}
 	first, err := Run(ctx, cfg, firstProvider, nil)
-	if !errors.Is(err, context.Canceled) || !first.Cancelled || firstProvider.calls < 1 {
+	if !errors.Is(err, context.Canceled) || !first.Cancelled || firstProvider.calls != 1 {
 		t.Fatalf("first=%+v err=%v calls=%d", first, err, firstProvider.calls)
 	}
-	secondProvider := &workflowProvider{}
+	layout, err := ResolveLayout(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := translate.LoadRunState(layout.TranslatedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedPath := "index.html"
+	if page, ok := state.Pages[completedPath]; !ok || page.Status != translate.StatusWritten {
+		t.Fatalf("completed page state=%+v", state.Pages)
+	}
+	for _, metadata := range []string{"state.json", "report.json"} {
+		if !fileExists(filepath.Join(layout.TranslatedRoot, "_kage", "translate", metadata)) {
+			t.Fatalf("missing persisted translation %s", metadata)
+		}
+	}
+	cacheEntries, err := filepath.Glob(filepath.Join(layout.TranslatedRoot, "_kage", "translate", "cache", "*", "*.json"))
+	if err != nil || len(cacheEntries) == 0 {
+		t.Fatalf("cache entries=%v err=%v", cacheEntries, err)
+	}
+	secondProvider := &recordingProvider{}
 	second, err := Run(context.Background(), cfg, secondProvider, nil)
 	if err != nil || second.Cancelled || second.Translation.Cancelled {
 		t.Fatalf("second=%+v err=%v", second, err)
 	}
-	if secondProvider.calls == 0 {
-		t.Fatal("resume did not finish remaining work")
+	seen := secondProvider.texts()
+	if len(seen) == 0 || !containsText(seen, "TWO_UNIQUE") || containsText(seen, "ROOT_UNIQUE") {
+		t.Fatalf("resume provider inputs=%q", seen)
+	}
+	if len(second.Translation.Failed) != 0 || !fileContains(filepath.Join(cfg.OutDir, "index.html"), "中文") || !fileContains(filepath.Join(cfg.OutDir, "two", "index.html"), "中文") {
+		t.Fatalf("resume did not publish both current translations: %+v", second.Translation)
 	}
 }
 
@@ -438,16 +490,47 @@ type cancelAfterProvider struct {
 	calls  int
 }
 
+type recordingProvider struct {
+	mu   sync.Mutex
+	seen []string
+}
+
 func (p *cancelAfterProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
 	p.calls++
 	values := map[string]string{}
 	for _, s := range segments {
-		values[s.ID] = s.Text
+		values[s.ID] = "中文 " + s.Text
 	}
 	if p.calls == 1 {
 		p.cancel()
 	}
 	return translate.BatchResult{Translations: values, APIRequests: 1}, nil
+}
+
+func (p *recordingProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	values := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		p.seen = append(p.seen, segment.Text)
+		values[segment.ID] = "中文 " + segment.Text
+	}
+	return translate.BatchResult{Translations: values, APIRequests: 1}, nil
+}
+
+func (p *recordingProvider) texts() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.seen...)
+}
+
+func containsText(values []string, want string) bool {
+	for _, value := range values {
+		if strings.Contains(value, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p cancelProvider) Translate(ctx context.Context, _ []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
