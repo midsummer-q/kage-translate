@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -215,7 +216,17 @@ func rootsOverlap(first, second string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("resolve internal diagnostic root: %w", err)
 	}
+	firstAbs = normalizePathForComparison(firstAbs)
+	secondAbs = normalizePathForComparison(secondAbs)
 	return pathContains(firstAbs, secondAbs) || pathContains(secondAbs, firstAbs), nil
+}
+
+func normalizePathForComparison(path string) string {
+	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(path)
+	}
+	return path
 }
 
 func pathContains(parent, child string) bool {

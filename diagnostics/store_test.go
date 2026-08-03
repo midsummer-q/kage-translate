@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -164,6 +165,29 @@ func TestStoreRejectsEqualAndOverlappingRoots(t *testing.T) {
 			store := Store{PublicRoot: roots.public, InternalRoot: internalRoot}
 			if _, err := store.Record(Failure{RunID: "run", Stage: StageWrite, Code: "failed", Message: "failed"}); err == nil {
 				t.Fatal("Record accepted equal or overlapping diagnostic roots")
+			}
+		})
+	}
+}
+
+func TestStoreRejectsCaseVariantOverlappingRootsOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific path comparison")
+	}
+	root := t.TempDir()
+	internalRoot := filepath.Join(root, ".kage", "diagnostics")
+	for _, roots := range []struct {
+		name   string
+		public string
+	}{
+		{name: "equal", public: filepath.Join(root, ".KAGE", "DIAGNOSTICS")},
+		{name: "public ancestor", public: filepath.Join(root, ".KAGE")},
+		{name: "public descendant", public: filepath.Join(root, ".KAGE", "DIAGNOSTICS", "PUBLIC")},
+	} {
+		t.Run(roots.name, func(t *testing.T) {
+			store := Store{PublicRoot: roots.public, InternalRoot: internalRoot}
+			if _, err := store.Record(Failure{RunID: "run", Stage: StageWrite, Code: "failed", Message: "failed"}); err == nil {
+				t.Fatal("Record accepted case-variant overlapping diagnostic roots")
 			}
 		})
 	}
