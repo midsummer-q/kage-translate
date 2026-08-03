@@ -129,11 +129,11 @@ func fillStats(dst *PackStats, c *clusterCache) {
 // buildWriter does the shared work of both BuildZIM and BuildZIMBytes: it loads
 // every file under mirrorDir into a zim.Writer with metadata and a main page.
 func buildWriter(mirrorDir string, opts ZIMOptions) (*zim.Writer, *clusterCache, error) {
-	info, err := os.Stat(mirrorDir)
+	info, err := os.Lstat(mirrorDir)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !info.IsDir() {
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, nil, fmt.Errorf("pack: %q is not a directory", mirrorDir)
 	}
 
@@ -162,13 +162,13 @@ func buildWriter(mirrorDir string, opts ZIMOptions) (*zim.Writer, *clusterCache,
 			return nil
 		}
 		rel := slashRel(mirrorDir, p)
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if privateMirrorEntry(rel) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 && privateMirrorAlias(mirrorDir, p) {
 			return nil
 		}
 		if d.IsDir() {
@@ -230,50 +230,16 @@ func buildWriter(mirrorDir string, opts ZIMOptions) (*zim.Writer, *clusterCache,
 
 // privateMirrorEntry identifies the workflow's non-publishable top-level
 // directory. It is deliberately case-insensitive so a copied .KAGE tree is no
-// less private on case-sensitive filesystems. _kage stays packable because
-// legacy mirrors store their localized assets there.
+// less private on case-sensitive filesystems. Legacy _kage assets remain
+// packable, except its exact translate staging subtree.
 func privateMirrorEntry(rel string) bool {
 	clean := filepath.ToSlash(filepath.Clean(rel))
 	if clean == "." || strings.HasPrefix(clean, "../") {
 		return false
 	}
-	first := strings.SplitN(clean, "/", 2)[0]
-	return strings.EqualFold(first, ".kage")
-}
-
-// privateMirrorAlias prevents a regular-looking symlink from importing a
-// private diagnostic or capture file into an archive under a public name.
-func privateMirrorAlias(mirrorDir, path string) bool {
-	root, err := filepath.EvalSymlinks(mirrorDir)
-	if err != nil {
-		return false
-	}
-	target, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return false
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if !strings.EqualFold(entry.Name(), ".kage") {
-			continue
-		}
-		privateRoot, err := filepath.EvalSymlinks(filepath.Join(root, entry.Name()))
-		if err == nil && pathInsidePrivate(target, privateRoot) {
-			return true
-		}
-	}
-	return false
-}
-
-func pathInsidePrivate(target, root string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	parts := strings.Split(clean, "/")
+	return strings.EqualFold(parts[0], ".kage") ||
+		(len(parts) > 1 && strings.EqualFold(parts[0], "_kage") && strings.EqualFold(parts[1], "translate"))
 }
 
 // pickMainPage chooses the archive's entry point: the root index if present,

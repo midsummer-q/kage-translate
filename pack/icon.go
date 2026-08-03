@@ -68,7 +68,16 @@ func Favicon48(mirrorDir string) ([]byte, bool) {
 func globIcon(dir, name string) []string {
 	var hits []string
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if privateMirrorEntry(slashRel(dir, p)) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if strings.EqualFold(d.Name(), name) {

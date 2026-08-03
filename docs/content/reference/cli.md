@@ -109,17 +109,29 @@ controls and makes no cost or workload estimates.
 | `--scope-prefix` | empty | Advanced: path prefix to crawl |
 | `--max-pages` | `0` | Advanced: maximum pages; `0` is unbounded |
 | `--selector` | empty | Advanced: main-content CSS selector |
-| `--workers` | adaptive | Advanced: capture/translation worker count |
-| `--batch-size` | adaptive | Advanced: text fragments per model request |
-| `--browser-pages` | adaptive | Advanced: browser page-pool size |
+| `--workers` | unset; capture `4`, translation `3` | Advanced: override both worker counts |
+| `--batch-size` | unset; translation `20` | Advanced: text fragments per model request |
+| `--browser-pages` | unset; capture `4` | Advanced: browser page-pool size |
 | `--crawl-delay` | robots rule | Advanced: delay between page starts |
 
 The command phases are capture, translation, publish, and complete. It reports
 browser fallback, crawl waits, batch shrinking, current-page skips, completed,
 cancelled, and final failures. A model-format failure uses code
-`model_response_format_invalid` with a format subcode such as
-`json_syntax_error`, `not_json`, or `protected_marker_mismatch`; the command retries and
-shrinks batches when safe. A changed or invalid site profile is ignored and
+`model_response_format_invalid` with one of these format subcodes; the command
+retries and shrinks batches when safe:
+
+| Subcode | Meaning |
+|---|---|
+| `not_json` | The provider response is not JSON. |
+| `json_syntax_error` | The response has invalid or extra JSON syntax. |
+| `missing_field` | A required response field is absent. |
+| `item_count_mismatch` | The response item count differs from the request. |
+| `unknown_or_duplicate_id` | A response ID is unknown or repeated. |
+| `empty_translation` | A returned translation is empty. |
+| `protected_marker_mismatch` | Protected code/markup markers changed. |
+| `model_refusal` | The model declined to provide a translation. |
+
+A changed or invalid site profile is ignored and
 relearned rather than being applied to a different page shape.
 
 Output layout: `.kage/source/`, `.kage/translated/`, `.kage/diagnostics/`, the

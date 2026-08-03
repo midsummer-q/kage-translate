@@ -18,7 +18,7 @@ $env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
   --out ".\cmake-tutorial-zh"
 ```
 
-默认目标语言是 `zh-CN`，默认模型是 `deepseek-chat`。高级覆盖参数是 `--scope-prefix`、`--max-pages`、`--selector`、`--workers`、`--batch-size`、`--browser-pages` 和 `--crawl-delay`；只在需要限定范围、正文选择器或并发边界时指定。`--to`、`--model` 与 `--glossary` 分别覆盖语言、模型和术语表。
+默认目标语言是 `zh-CN`，默认模型是 `deepseek-chat`。高级覆盖参数是 `--scope-prefix`、`--max-pages`、`--selector`、`--workers`、`--batch-size`、`--browser-pages` 和 `--crawl-delay`；未覆盖时，采集固定使用 4 个 worker、4 个浏览器页面，翻译固定使用 3 个 worker、每批 20 个片段。`--to`、`--model` 与 `--glossary` 分别覆盖语言、模型和术语表。
 
 公开根目录是 `--out`；以下内容只在本机私有目录，不会被 `serve` 提供或被 `pack` 打包（大小写变体和符号链接别名也一样）：
 
@@ -32,7 +32,20 @@ $env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
 
 中断后运行相同命令可继续。`--retry-failed` 只重新处理上次最终失败页面。站点 profile 只在主机和页面结构仍匹配时复用；失效、缺失或不合法的 profile 会自动忽略并重新学习，避免把旧正文选择应用于新的页面形状。
 
-终端显示浏览器回退、robots 等待、批次缩小、跳过最新页面、完成/取消与最终失败。模型格式失败使用 `model_response_format_invalid` 和格式子代码（例如 `json_syntax_error`、`not_json`、`protected_marker_mismatch`）；安全时会缩小批次并重试。详细错误只显示安全 URL/相对路径、阶段、代码/子代码、HTTP 状态、响应长度、重试次数、建议及公开报告路径；永不打印 API Key、完整响应或私有诊断路径。
+终端显示浏览器回退、robots 等待、批次缩小、跳过最新页面、完成/取消与最终失败。模型格式失败使用 `model_response_format_invalid` 和以下全部格式子代码；安全时会缩小批次并重试：
+
+| 子代码 | 含义 |
+| --- | --- |
+| `not_json` | 模型响应不是 JSON。 |
+| `json_syntax_error` | JSON 语法无效或包含额外值。 |
+| `missing_field` | 缺少必填响应字段。 |
+| `item_count_mismatch` | 响应项目数与请求不一致。 |
+| `unknown_or_duplicate_id` | 响应 ID 未知或重复。 |
+| `empty_translation` | 返回的译文为空。 |
+| `protected_marker_mismatch` | 受保护的代码或标记占位符被改变。 |
+| `model_refusal` | 模型拒绝提供译文。 |
+
+详细错误只显示安全 URL/相对路径、阶段、代码/子代码、HTTP 状态、响应长度、重试次数、建议及公开报告路径；永不打印 API Key、完整响应或私有诊断路径。
 
 退出码为：`0` 全部完成；`1` 参数、凭据、状态或文件系统致命错误；`2` 命令完成但有部分页面失败；`130` Ctrl-C 取消且断点已保存。
 

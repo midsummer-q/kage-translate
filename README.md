@@ -78,9 +78,10 @@ status, retry count, and public report path, never a key, raw response, or
 private diagnostic path.
 
 Advanced overrides are `--scope-prefix`, `--max-pages`, `--selector`,
-`--workers`, `--batch-size`, `--browser-pages`, and `--crawl-delay`; defaults
-adapt to the site, so set them only when you need a bound or a known content
-selector. The command respects robots rules and crawl waits, does not bypass
+`--workers`, `--batch-size`, `--browser-pages`, and `--crawl-delay`. Without
+an override, capture uses 4 workers and 4 browser pages; translation uses 3
+workers and batches 20 fragments. The command respects robots rules and crawl
+waits, does not bypass
 access controls, and does not produce cost or workload estimates.
 
 ## Quick start

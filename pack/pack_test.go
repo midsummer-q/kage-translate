@@ -3,6 +3,7 @@ package pack
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -11,6 +12,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/tamnd/kage/urlx"
@@ -155,7 +158,7 @@ func TestBuildZIMExcludesPrivateKageDirectoryButKeepsLegacyAssets(t *testing.T) 
 		t.Fatalf("public redacted error report was excluded: %v", err)
 	}
 	alias := filepath.Join(host, "private-response.json")
-	if err := os.Symlink(private, alias); err == nil {
+	if createSymlinkOrSkip(t, private, alias) {
 		out = filepath.Join(t.TempDir(), "private-alias-filtered.zim")
 		if _, _, err := BuildZIM(host, ZIMOptions{Out: out, Date: "2026-08-03"}); err != nil {
 			t.Fatal(err)
@@ -168,9 +171,56 @@ func TestBuildZIMExcludesPrivateKageDirectoryButKeepsLegacyAssets(t *testing.T) 
 		if _, err := reader.Get(zim.NamespaceContent, "private-response.json"); err == nil {
 			t.Fatal("symlink alias to private diagnostic was packed")
 		}
-	} else {
-		t.Logf("symlink alias check skipped: %v", err)
 	}
+}
+
+func TestBuildZIMSkipsEverySymlinkEntry(t *testing.T) {
+	host := writeMirror(t)
+	external := filepath.Join(t.TempDir(), "external-sentinel.txt")
+	if err := os.WriteFile(external, []byte("EXTERNAL_PACK_SENTINEL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(host, "external-sentinel.txt")
+	if !createSymlinkOrSkip(t, external, alias) {
+		return
+	}
+
+	out := filepath.Join(t.TempDir(), "symlink-filtered.zim")
+	if _, _, err := BuildZIM(host, ZIMOptions{Out: out, Date: "2026-08-04"}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := zim.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	if _, err := reader.Get(zim.NamespaceContent, "external-sentinel.txt"); err == nil {
+		t.Fatal("external symlink target was packed")
+	}
+}
+
+func TestBuildZIMRejectsSymlinkMirrorRoot(t *testing.T) {
+	host := writeMirror(t)
+	alias := filepath.Join(t.TempDir(), "mirror-alias")
+	if !createSymlinkOrSkip(t, host, alias) {
+		return
+	}
+	if _, _, err := BuildZIM(alias, ZIMOptions{Out: filepath.Join(t.TempDir(), "alias.zim")}); err == nil {
+		t.Fatal("symlink mirror root was accepted")
+	}
+}
+
+func createSymlinkOrSkip(t *testing.T, target, link string) bool {
+	t.Helper()
+	if err := os.Symlink(target, link); err == nil {
+		return true
+	} else if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+		t.Logf("symlink check skipped: Windows privilege not held: %v", err)
+		return false
+	} else {
+		t.Fatalf("create symlink %q -> %q: %v", link, target, err)
+	}
+	return false
 }
 
 func TestBuildZIMDeterministic(t *testing.T) {

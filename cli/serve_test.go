@@ -14,6 +14,7 @@ func TestPublicMirrorHandlerServesPublicFilesAndRejectsPrivateKage(t *testing.T)
 	for rel, body := range map[string]string{
 		"index.html":                          "public page",
 		"_kage/example.test/style.css":        "body { color: black; }",
+		"_kage/translate/cache/stale.json":    `{"secret":"stale"}`,
 		".kage/diagnostics/example.json":      `{"raw":"private"}`,
 		".KAGE/diagnostics/case-variant.json": `{"raw":"private"}`,
 	} {
@@ -34,8 +35,12 @@ func TestPublicMirrorHandlerServesPublicFilesAndRejectsPrivateKage(t *testing.T)
 	}{
 		{"/index.html", http.StatusOK},
 		{"/_kage/example.test/style.css", http.StatusOK},
+		{"/_kage/translate/cache/stale.json", http.StatusNotFound},
+		{"/_KAGE/TRANSLATE/cache/stale.json", http.StatusNotFound},
 		{"/.kage/diagnostics/example.json", http.StatusNotFound},
 		{"/.KAGE/diagnostics/case-variant.json", http.StatusNotFound},
+		{"/%2ekage/diagnostics/example.json", http.StatusNotFound},
+		{`/_kage\translate\cache\stale.json`, http.StatusNotFound},
 		{"/public/../.kage/diagnostics/example.json", http.StatusNotFound},
 	} {
 		response, err := http.Get(server.URL + request.path)

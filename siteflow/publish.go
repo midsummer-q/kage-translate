@@ -20,6 +20,9 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 	if err := ensureExistingRealDir(publicRoot); err != nil {
 		return err
 	}
+	if err := rejectLegacyPublicTranslationState(publicRoot); err != nil {
+		return err
+	}
 	err := filepath.WalkDir(staging, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("translated staging could not be inspected")
@@ -72,6 +75,37 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// rejectLegacyPublicTranslationState fails closed if an older public output
+// contains the translator's private staging subtree. It validates the exact
+// reserved path with Lstat and never follows or deletes a user-owned path.
+func rejectLegacyPublicTranslationState(publicRoot string) error {
+	root, err := filepath.Abs(publicRoot)
+	if err != nil {
+		return fmt.Errorf("published private state could not be resolved")
+	}
+	privateRoot := filepath.Join(root, "_kage", "translate")
+	rel, err := filepath.Rel(root, privateRoot)
+	if err != nil || rel != filepath.Join("_kage", "translate") {
+		return fmt.Errorf("published private state path is unsafe")
+	}
+	assetRoot := filepath.Dir(privateRoot)
+	info, err := os.Lstat(assetRoot)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("published asset root is unsafe")
+	}
+	info, err = os.Lstat(privateRoot)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("published private state is unsafe")
+	}
+	return fmt.Errorf("published private translator state must be removed before publishing")
 }
 
 func excludedPublicPath(rel string) bool {

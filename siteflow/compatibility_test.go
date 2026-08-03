@@ -37,6 +37,19 @@ func TestPublicWorkflowCompatibilityWithPack(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cfg.OutDir, ".kage", "diagnostics", "provider-response.json"), []byte(`{"raw":"full provider response"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	stale := filepath.Join(cfg.OutDir, "_kage", "translate", "cache", "stale-secret.json")
+	if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte(`{"secret":"stale private state"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), cfg, &workflowProvider{}, nil); err == nil {
+		t.Fatal("republish accepted stale public translator state")
+	}
+	if _, err := os.Lstat(stale); err != nil {
+		t.Fatalf("fail-closed state changed unexpectedly: %v", err)
+	}
 
 	archive := filepath.Join(t.TempDir(), "public-zh.zim")
 	if _, _, err := pack.BuildZIM(cfg.OutDir, pack.ZIMOptions{Out: archive, NoCompress: true, Date: "2026-08-03"}); err != nil {
@@ -63,6 +76,7 @@ func TestPublicWorkflowCompatibilityWithPack(t *testing.T) {
 		".kage/diagnostics/provider-response.json",
 		".kage/source/",
 		".kage/translated/_kage/translate/cache/",
+		"_kage/translate/cache/stale-secret.json",
 	} {
 		if _, err := reader.Get(zim.NamespaceContent, private); err == nil {
 			t.Fatalf("private workflow entry %q was packed", private)

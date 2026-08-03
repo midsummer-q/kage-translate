@@ -67,7 +67,7 @@ $env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new(
 
 `--out` 下的文件是可发布内容；源镜像、翻译暂存区、站点配置、缓存和完整模型响应只保存在 `--out/.kage/` 私有目录。`serve` 与 `pack` 不会提供或打包该目录；`reports/errors/` 是刻意保留的公开、脱敏失败报告。用相同命令可断点继续；`--retry-failed` 只重试上次失败页面。终端只显示安全的页面路径、阶段、代码/子代码、HTTP 状态、重试次数和公开报告路径，不显示 Key、完整响应或私有诊断路径。
 
-高级覆盖参数为 `--scope-prefix`、`--max-pages`、`--selector`、`--workers`、`--batch-size`、`--browser-pages` 与 `--crawl-delay`；默认值会适配网站，只在需要设定边界或已知正文选择器时覆盖。命令遵守 robots 规则和等待时间，不绕过访问控制，也不会生成费用或工作负载估算。
+高级覆盖参数为 `--scope-prefix`、`--max-pages`、`--selector`、`--workers`、`--batch-size`、`--browser-pages` 与 `--crawl-delay`。不覆盖时，采集使用 4 个 worker 和 4 个浏览器页面；翻译使用 3 个 worker、每批 20 个片段。命令遵守 robots 规则和等待时间，不绕过访问控制，也不会生成费用或工作负载估算。
 
 ## 快速开始
 

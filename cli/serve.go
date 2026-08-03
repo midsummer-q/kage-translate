@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -85,7 +86,7 @@ func runServe(ctx context.Context, dir, addr string) error {
 func publicMirrorHandler(root http.FileSystem) http.Handler {
 	files := http.FileServer(root)
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if privateMirrorRequest(root, request.URL.Path) {
+		if privateMirrorRequest(root, request.URL.Path) || privateMirrorRequest(root, request.URL.RawPath) {
 			http.NotFound(w, request)
 			return
 		}
@@ -94,14 +95,30 @@ func publicMirrorHandler(root http.FileSystem) http.Handler {
 }
 
 func privateMirrorRequest(root http.FileSystem, rawPath string) bool {
-	clean := path.Clean("/" + strings.ReplaceAll(rawPath, `\`, "/"))
-	for _, component := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
-		if strings.EqualFold(component, ".kage") {
-			return true
-		}
+	if rawPath == "" {
+		return false
+	}
+	decoded, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return true
+	}
+	clean := path.Clean("/" + strings.ReplaceAll(decoded, `\`, "/"))
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	if privateMirrorURLParts(parts) {
+		return true
 	}
 	dir, ok := root.(http.Dir)
 	return ok && resolvesInsidePrivateMirror(string(dir), clean)
+}
+
+func privateMirrorURLParts(parts []string) bool {
+	if len(parts) == 0 {
+		return false
+	}
+	if strings.EqualFold(parts[0], ".kage") {
+		return true
+	}
+	return len(parts) > 1 && strings.EqualFold(parts[0], "_kage") && strings.EqualFold(parts[1], "translate")
 }
 
 func resolvesInsidePrivateMirror(root, cleanURLPath string) bool {
@@ -117,16 +134,44 @@ func resolvesInsidePrivateMirror(root, cleanURLPath string) bool {
 	if err != nil {
 		return false
 	}
-	for _, entry := range entries {
-		if !strings.EqualFold(entry.Name(), ".kage") {
-			continue
-		}
-		privateRoot, err := filepath.EvalSymlinks(filepath.Join(base, entry.Name()))
-		if err == nil && pathInside(target, privateRoot) {
+	for _, privateRoot := range privateMirrorRoots(base, entries) {
+		if pathInside(target, privateRoot) {
 			return true
 		}
 	}
 	return false
+}
+
+func privateMirrorRoots(base string, entries []os.DirEntry) []string {
+	roots := make([]string, 0, 2)
+	for _, entry := range entries {
+		entryPath := filepath.Join(base, entry.Name())
+		if strings.EqualFold(entry.Name(), ".kage") {
+			if resolved, err := filepath.EvalSymlinks(entryPath); err == nil {
+				roots = append(roots, resolved)
+			}
+			continue
+		}
+		if !strings.EqualFold(entry.Name(), "_kage") {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(entryPath)
+		if err != nil {
+			continue
+		}
+		children, err := os.ReadDir(resolved)
+		if err != nil {
+			continue
+		}
+		for _, child := range children {
+			if strings.EqualFold(child.Name(), "translate") {
+				if privateRoot, err := filepath.EvalSymlinks(filepath.Join(resolved, child.Name())); err == nil {
+					roots = append(roots, privateRoot)
+				}
+			}
+		}
+	}
+	return roots
 }
 
 func pathInside(target, root string) bool {
