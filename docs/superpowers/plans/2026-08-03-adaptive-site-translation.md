@@ -854,6 +854,13 @@ git commit -m "feat: coordinate adaptive site translation"
 - Modify: `cli/clone.go`
 - Modify: `cli/translate.go`
 - Modify: `cli/translate_test.go`
+- Modify: `siteflow/runner.go`
+- Modify: `siteflow/runner_test.go`
+- Modify: `translate/config.go`
+- Modify: `translate/runner.go`
+- Modify: `translate/runner_test.go`
+- Modify: `clone/stats.go`
+- Modify: `clone/cloner_test.go`
 
 **Interfaces:**
 - Consumes: `siteflow.DefaultConfig`, `siteflow.Run`, structured events, and detailed failures.
@@ -910,10 +917,10 @@ func TestRenderFailureShowsModelFormatDetails(t *testing.T) {
         ResponsePreview: `{"translations":[`,
         Attempts: []diagnostics.Attempt{{Action:"批次从 20 缩小到 5", Outcome:"仍然失败"}},
         Advice: []string{"检查 API 服务状态后使用 --retry-failed"},
-        DiagnosticPath: `.kage/diagnostics/run-1.json`,
+        PublicReportPath: `reports/errors/run-1.json`,
     })
     text := out.String()
-    for _, want := range []string{"翻译失败", "大模型响应校验", "json_syntax_error", "1247", "响应预览", "--retry-failed", "run-1.json"} {
+    for _, want := range []string{"翻译失败", "大模型响应校验", "json_syntax_error", "1247", "响应预览", "--retry-failed", "reports/errors/run-1.json"} {
         if !strings.Contains(text, want) { t.Fatalf("missing %q in %s", want, text) }
     }
 }
@@ -923,7 +930,7 @@ Add progress snapshots for five phases, waiting with duration, browser fallback,
 
 - [ ] **Step 5: Implement shared Chinese renderers and upgrade existing `translate` output**
 
-Render page URL, local path, stage, code/subcode, cause, HTTP status, response length/preview, attempts, impact, advice, public report, and internal diagnostic path when present. Keep full response bodies out of terminal output. Set a diagnostics store on the existing `translate` command so it also shows detailed final page failures instead of only “有 N 个页面翻译失败”. Update existing clone failure printing to call the same renderer whenever a structured detail is present, while retaining the legacy reason line for older results.
+Render sanitized page URL, local path, stage, code/subcode, cause, HTTP status, response length/safe bounded preview, attempts, impact, advice, and a validated public report path. Never render internal diagnostic paths or full response bodies. Set a diagnostics store on the existing `translate` command using the approved `.kage/diagnostics` layout so it also shows detailed final page failures instead of only “有 N 个页面翻译失败”. Update existing clone failure printing to call the same renderer whenever a structured detail is present, while retaining the legacy reason line for older results. Wire canonical browser-fallback and batch-shrink events from the real engines through `siteflow`, and report uncapped failure totals while keeping retained failure detail samples bounded.
 
 - [ ] **Step 6: Run CLI and short tests**
 
@@ -935,7 +942,7 @@ Render page URL, local path, stage, code/subcode, cause, HTTP status, response l
 - [ ] **Step 7: Commit the CLI**
 
 ```powershell
-git add cli/translate_site.go cli/translate_site_test.go cli/diagnostics.go cli/diagnostics_test.go cli/root.go cli/clone.go cli/translate.go cli/translate_test.go
+git add cli/translate_site.go cli/translate_site_test.go cli/diagnostics.go cli/diagnostics_test.go cli/root.go cli/clone.go cli/translate.go cli/translate_test.go siteflow/runner.go siteflow/runner_test.go translate/config.go translate/runner.go translate/runner_test.go clone/stats.go clone/cloner_test.go
 git commit -m "feat: expose adaptive translate-site command"
 ```
 
