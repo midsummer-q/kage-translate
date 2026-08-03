@@ -346,3 +346,41 @@ func (document *SegmentDocument) Render() ([]byte, error) {
 	}
 	return output.Bytes(), nil
 }
+
+func splitSegmentTextNodes(segment Segment) []Segment {
+	matches := anyMarkerPattern.FindAllStringIndex(segment.Text, -1)
+	parts := make([]Segment, 0, len(matches)/2)
+	start := -1
+	expectedClose := ""
+	for _, match := range matches {
+		token := segment.Text[match[0]:match[1]]
+		if strings.HasPrefix(token, "[[KAGE_T") {
+			if start >= 0 {
+				return nil
+			}
+			index := strings.TrimSuffix(strings.TrimPrefix(token, "[[KAGE_T"), "]]")
+			if index == "" {
+				return nil
+			}
+			start = match[0]
+			expectedClose = "[[/KAGE_T" + index + "]]"
+			continue
+		}
+		if start >= 0 && token == expectedClose {
+			parts = append(parts, Segment{ID: segment.ID, Text: segment.Text[start:match[1]]})
+			start = -1
+			expectedClose = ""
+		}
+	}
+	if start >= 0 || len(parts) < 2 {
+		return nil
+	}
+	var joined strings.Builder
+	for _, part := range parts {
+		joined.WriteString(part.Text)
+	}
+	if joined.String() != segment.Text {
+		return nil
+	}
+	return parts
+}

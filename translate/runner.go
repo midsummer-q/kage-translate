@@ -354,9 +354,30 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 				return failed
 			}
 			translated := retryResult.Translations[item.segment.ID]
-			if retryResult.APIRequests < 0 || !validBatchTranslations(singleton, retryResult.Translations) ||
-				!validDocumentSegment(segmentDocument, item.segment.ID, translated) {
+			if retryResult.APIRequests < 0 || !validBatchTranslations(singleton, retryResult.Translations) {
 				return runner.failPage(page, FailureResponseValidation, outcome)
+			}
+			if !validDocumentSegment(segmentDocument, item.segment.ID, translated) {
+				var fallbackErr error
+				var fallbackRequests int
+				translated, fallbackRequests, fallbackErr = runner.translateTextNodes(ctx, item.segment)
+				outcome.apiRequests += fallbackRequests
+				if fallbackErr != nil {
+					if ctx.Err() != nil || errors.Is(fallbackErr, context.Canceled) || errors.Is(fallbackErr, context.DeadlineExceeded) {
+						outcome.cancelled = true
+						return outcome
+					}
+					failed := runner.failPage(page, classifyProviderFailure(fallbackErr), outcome)
+					var typed *ProviderError
+					if errors.As(fallbackErr, &typed) &&
+						(typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
+						failed.fatal = fallbackErr
+					}
+					return failed
+				}
+				if !validDocumentSegment(segmentDocument, item.segment.ID, translated) {
+					return runner.failPage(page, FailureResponseValidation, outcome)
+				}
 			}
 			stored, err := runner.cache.PutIfAbsent(item.key, translated)
 			if err != nil {
@@ -507,6 +528,27 @@ func validDocumentSegment(document *SegmentDocument, id, translated string) bool
 		}
 	}
 	return false
+}
+
+func (runner *runCoordinator) translateTextNodes(ctx context.Context, segment Segment) (string, int, error) {
+	parts := splitSegmentTextNodes(segment)
+	if len(parts) == 0 {
+		return "", 0, &ProviderError{Kind: ProviderErrorResponseValidation}
+	}
+	requests := 0
+	var combined strings.Builder
+	for _, part := range parts {
+		result, err := runner.provider.Translate(ctx, []Segment{part}, runner.cfg.TargetLanguage, runner.glossary)
+		requests += result.APIRequests
+		if err != nil {
+			return "", requests, err
+		}
+		if result.APIRequests < 0 || !validBatchTranslations([]Segment{part}, result.Translations) {
+			return "", requests, &ProviderError{Kind: ProviderErrorResponseValidation}
+		}
+		combined.WriteString(result.Translations[part.ID])
+	}
+	return combined.String(), requests, nil
 }
 
 func parsePageDocument(path string) (*html.Node, error) {

@@ -284,6 +284,38 @@ func TestRunRetriesOnlyMarkerInvalidBatchSegmentsIndividually(t *testing.T) {
 	}
 }
 
+func TestRunSplitsMarkerInvalidSingletonIntoTextNodes(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeTestFile(t, filepath.Join(source, "page.html"),
+		`<!doctype html><html><body><main><p>How to use shell commands inside <strong>GDB</strong></p></main></body></html>`)
+	provider := &markerSplitFallbackProvider{}
+	cfg := DefaultConfig(source)
+	cfg.OutDir = out
+	cfg.Workers = 1
+	cfg.BatchSize = 20
+
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Succeeded) != 1 || len(result.Report.Failed) != 0 {
+		t.Fatalf("unexpected result: %#v", result.Report)
+	}
+	if result.Report.APIRequests != 4 || provider.callCount() != 4 {
+		t.Fatalf("API requests = %d, provider calls = %d, want batch, singleton, and two text-node calls",
+			result.Report.APIRequests, provider.callCount())
+	}
+	data, err := os.ReadFile(filepath.Join(out, "page.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "如何在 ") || !strings.Contains(string(data), "GDB 中使用 shell 命令") {
+		t.Fatalf("text-node fallback did not produce a complete translation: %s", data)
+	}
+}
+
 type fakeProvider struct {
 	mu        sync.Mutex
 	calls     int
@@ -373,6 +405,33 @@ func (provider *divergentConcurrentProvider) Translate(ctx context.Context, segm
 type markerRetryProvider struct {
 	mu    sync.Mutex
 	calls int
+}
+
+type markerSplitFallbackProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (provider *markerSplitFallbackProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.mu.Lock()
+	provider.calls++
+	provider.mu.Unlock()
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		text := strings.ReplaceAll(segment.Text, "How to use shell commands inside ", "如何在 ")
+		text = strings.ReplaceAll(text, "GDB", "GDB 中使用 shell 命令")
+		if strings.Count(segment.Text, "[[KAGE_T") > 1 {
+			text = strings.Replace(text, "[[/KAGE_T0]]", "", 1)
+		}
+		translations[segment.ID] = text
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+func (provider *markerSplitFallbackProvider) callCount() int {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	return provider.calls
 }
 
 func (provider *markerRetryProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
