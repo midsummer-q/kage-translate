@@ -269,6 +269,9 @@ func printFailures(res clone.Result) {
 	for _, f := range res.Failures {
 		line := fmt.Sprintf("    %s  %s", styleErr.Render(f.Reason), f.URL)
 		fmt.Fprintln(os.Stderr, line)
+		if f.Detail.Stage != "" || f.Detail.Code != "" || f.Detail.Message != "" {
+			renderFailure(os.Stderr, f.Detail)
+		}
 		if f.Referer != "" {
 			fmt.Fprintln(os.Stderr, styleDim.Render("      referenced by "+f.Referer))
 		}

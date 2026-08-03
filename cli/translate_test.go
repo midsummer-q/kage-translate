@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tamnd/kage/diagnostics"
 	core "github.com/tamnd/kage/translate"
 )
 
@@ -120,6 +121,24 @@ func TestTranslateCommandMapsResultsAndDoesNotLeakAPIKey(t *testing.T) {
 				t.Fatalf("summary missing output directory: %q", stdout.String())
 			}
 		})
+	}
+}
+
+func TestTranslateCommandRendersStructuredFinalFailure(t *testing.T) {
+	oldGetenv, oldRun := translationGetenv, runTranslation
+	defer func() { translationGetenv, runTranslation = oldGetenv, oldRun }()
+	translationGetenv = func(string) string { return "sk-do-not-print" }
+	runTranslation = func(context.Context, core.Config, core.Provider, core.EmitFunc) (core.Result, error) {
+		return core.Result{OutDir: "translated", Report: core.Report{Failed: []string{"a.html"}, Failures: []core.PageFailure{{RelPath: "a.html", Detail: diagnostics.Failure{Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Subcode: "json_syntax_error"}}}}}, nil
+	}
+	var stderr bytes.Buffer
+	cmd := newTranslateCmd()
+	cmd.SetArgs([]string{t.TempDir()})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&stderr)
+	err := cmd.Execute()
+	if exitCode(err) != 2 || !strings.Contains(stderr.String(), "大模型响应校验") || !strings.Contains(stderr.String(), "json_syntax_error") {
+		t.Fatalf("final structured failure was not rendered: err=%v stderr=%q", err, stderr.String())
 	}
 }
 

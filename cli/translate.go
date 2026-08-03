@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tamnd/kage/diagnostics"
 	core "github.com/tamnd/kage/translate"
 )
 
@@ -73,6 +75,7 @@ func runTranslateCommand(cmd *cobra.Command, source string, flags *translateFlag
 	cfg.Model = flags.model
 	cfg.BatchSize = flags.batchSize
 	cfg.Workers = flags.workers
+	cfg.FailureSink = &diagnostics.Store{PublicRoot: filepath.Join(cfg.OutDir, "reports", "errors"), InternalRoot: filepath.Join(cfg.OutDir, "_kage", "diagnostics")}
 	if err := cfg.Validate(); err != nil {
 		return &ExitError{Code: 1, Err: fmt.Errorf("翻译参数无效：%w", err)}
 	}
@@ -113,6 +116,9 @@ func runTranslateCommand(cmd *cobra.Command, source string, flags *translateFlag
 		return &ExitError{Code: 1, Err: runErr}
 	}
 	if len(result.Report.Failed) > 0 {
+		for _, failure := range result.Report.Failures {
+			renderFailure(cmd.ErrOrStderr(), failure.Detail)
+		}
 		return &ExitError{Code: 2, Err: fmt.Errorf("有 %d 个页面翻译失败", len(result.Report.Failed))}
 	}
 	return nil
