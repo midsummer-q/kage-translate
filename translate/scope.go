@@ -188,6 +188,9 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 	semanticCandidates := make([]CandidateDecision, 0, len(profileCandidates)+3)
 	semanticCandidates = append(semanticCandidates, profileCandidates...)
 	for _, rule := range []ContentRule{{Kind: "main"}, {Kind: "article"}, {Kind: "role-main"}} {
+		if rule == cfg.ProfileRule {
+			continue
+		}
 		matches := visibleElements(doc, rulePredicate(rule))
 		if len(matches) == 1 {
 			visible, links, _, _ := contentStats(matches[0])

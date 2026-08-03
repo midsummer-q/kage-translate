@@ -22,7 +22,7 @@ func renderFailure(w io.Writer, failure diagnostics.Failure) {
 	renderFailureText(&rendered, failure)
 	value := []rune(rendered.String())
 	if len(value) > maxTerminalRunes {
-		value = append(value[:maxTerminalRunes], '…')
+		value = append(value[:maxTerminalRunes-1], '…')
 	}
 	_, _ = io.WriteString(w, string(value))
 }
@@ -235,7 +235,7 @@ func safeRelativePath(value string) string {
 
 func safeCode(value string) string {
 	value = diagnostics.Redact(value)
-	if value == "" || len(value) > maxTerminalValue || hasPrivateComponent(value) {
+	if value == "" || len(value) > maxTerminalValue || unsafeTerminalText(value) {
 		return ""
 	}
 	for _, r := range value {

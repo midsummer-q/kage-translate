@@ -80,7 +80,16 @@ func TestTerminalDiagnosticsRejectPathBypassesAndBoundOutput(t *testing.T) {
 		advice[i] = "retry safely"
 	}
 	renderFailure(&out, diagnostics.Failure{Message: "useful message", Attempts: attempts, Advice: advice})
-	if len([]rune(out.String())) > maxTerminalRunes+1 || !strings.Contains(out.String(), "useful message") || !strings.Contains(out.String(), "retry=failed(1)") {
+	if len([]rune(out.String())) > maxTerminalRunes || !strings.Contains(out.String(), "useful message") || !strings.Contains(out.String(), "retry=failed(1)") {
 		t.Fatalf("bounded output=%q", out.String())
+	}
+}
+
+func TestTerminalDiagnosticsSuppressesLongSecretLikeCodesAndAttempts(t *testing.T) {
+	sentinel := strings.Repeat("a", 80)
+	var out bytes.Buffer
+	renderFailure(&out, diagnostics.Failure{Code: sentinel, Subcode: sentinel, Attempts: []diagnostics.Attempt{{Action: sentinel, Outcome: sentinel}}, Message: "useful message"})
+	if strings.Contains(out.String(), sentinel) || !strings.Contains(out.String(), "useful message") {
+		t.Fatalf("terminal=%q", out.String())
 	}
 }

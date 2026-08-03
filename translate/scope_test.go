@@ -130,10 +130,14 @@ func TestFindContentRootsRecordsOneRejectedUniqueProfileCandidate(t *testing.T) 
 	if err != nil || len(decision.Candidates) == 0 || decision.Candidates[0].Rule.Kind != "article" || decision.Candidates[0].Reason != "too little visible content" {
 		t.Fatalf("decision=%+v err=%v", decision, err)
 	}
-	for _, candidate := range decision.Candidates[1:] {
-		if candidate.Rule.Kind == "article" && candidate.Reason == "profile rule has multiple visible matches" {
-			t.Fatalf("duplicate profile rejection=%+v", decision.Candidates)
+	articleCandidates := 0
+	for _, candidate := range decision.Candidates {
+		if candidate.Rule.Kind == "article" {
+			articleCandidates++
 		}
+	}
+	if articleCandidates != 1 {
+		t.Fatalf("duplicate profile/semantic evidence=%+v", decision.Candidates)
 	}
 }
 
