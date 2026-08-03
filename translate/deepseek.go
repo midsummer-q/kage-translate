@@ -251,14 +251,14 @@ func parseDeepSeekResponse(data []byte, requested []Segment) (map[string]string,
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(&envelope); err != nil {
-		return nil, responseDecodeFailure(err, data, "")
+		return nil, outerResponseDecodeFailure(err, data)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return nil, newResponseFailure(ResponseJSONSyntax, "unexpected additional JSON value", data, "")
+		return nil, newOuterResponseFailure(ResponseJSONSyntax, "unexpected additional JSON value", data)
 	}
 	if len(envelope.Choices) != 1 || envelope.Choices[0].Message.Content == nil || strings.TrimSpace(*envelope.Choices[0].Message.Content) == "" {
-		return nil, newResponseFailure(ResponseMissingField, "response envelope must contain one assistant message", data, "")
+		return nil, newOuterResponseFailure(ResponseMissingField, "response envelope must contain one assistant message", data)
 	}
 	assistant := *envelope.Choices[0].Message.Content
 
@@ -330,6 +330,21 @@ func responseDecodeFailure(err error, raw []byte, assistant string) *ProviderErr
 	return newResponseFailure(subcode, err.Error(), raw, assistant)
 }
 
+func outerResponseDecodeFailure(err error, raw []byte) *ProviderError {
+	subcode := ResponseNotJSON
+	var syntaxError *json.SyntaxError
+	if errors.As(err, &syntaxError) || errors.Is(err, io.ErrUnexpectedEOF) {
+		subcode = ResponseJSONSyntax
+	}
+	return newOuterResponseFailure(subcode, err.Error(), raw)
+}
+
+func newOuterResponseFailure(subcode, cause string, raw []byte) *ProviderError {
+	failure := newResponseFailure(subcode, cause, raw, "")
+	failure.Failure.ResponseLength = len(raw)
+	return failure
+}
+
 func sameMarkers(requested []Segment, id, translated string) bool {
 	for _, segment := range requested {
 		if segment.ID != id {
@@ -372,16 +387,15 @@ func newProviderFailure(kind ProviderErrorKind, code, message, cause string, sta
 	return &ProviderError{
 		Kind: kind,
 		Failure: diagnostics.Failure{
-			Stage:           diagnostics.StageTranslate,
-			Code:            code,
-			Message:         message,
-			Cause:           diagnostics.Redact(cause),
-			HTTPStatus:      status,
-			ResponseLength:  len(raw),
-			ResponsePreview: diagnostics.Preview(string(raw), 500),
-			Retryable:       retryable,
-			Attempts:        append([]diagnostics.Attempt(nil), attempts...),
-			Internal:        &diagnostics.Internal{ResponseBody: diagnostics.Redact(string(raw))},
+			Stage:          diagnostics.StageTranslate,
+			Code:           code,
+			Message:        message,
+			Cause:          diagnostics.Redact(cause),
+			HTTPStatus:     status,
+			ResponseLength: len(raw),
+			Retryable:      retryable,
+			Attempts:       append([]diagnostics.Attempt(nil), attempts...),
+			Internal:       &diagnostics.Internal{ResponseBody: diagnostics.Redact(string(raw))},
 		},
 	}
 }

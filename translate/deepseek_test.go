@@ -124,6 +124,34 @@ func TestDeepSeekClassifiesInvalidResponses(t *testing.T) {
 	}
 }
 
+func TestDeepSeekClassifiesMalformedOuterEnvelopes(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"truncated", `{"choices":[`},
+		{"malformed", `{"choices":[}`},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			server := deepSeekRawResponseServer(test.raw)
+			defer server.Close()
+			provider := mustDeepSeekProvider(t, DeepSeekOptions{
+				APIKey: "sk-outer-envelope-sentinel", Endpoint: server.URL, Client: server.Client(), Sleep: noSleep, Jitter: identityDelay,
+			})
+			_, err := provider.Translate(context.Background(), []Segment{{ID: "seg-000001", Text: "source"}}, "zh-CN", Glossary{})
+			providerError := assertProviderError(t, err, ProviderErrorResponseValidation)
+			failure := providerError.Diagnostic()
+			if failure.Subcode != ResponseJSONSyntax || failure.ResponseLength != len(test.raw) || failure.ResponsePreview != "" {
+				t.Fatalf("diagnostic = %#v", failure)
+			}
+			if failure.Internal == nil || failure.Internal.ResponseBody != test.raw {
+				t.Fatalf("internal response body = %#v, want %q", failure.Internal, test.raw)
+			}
+		})
+	}
+}
+
 func TestDeepSeekRetriesTransientStatuses(t *testing.T) {
 	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -245,6 +273,12 @@ func TestDeepSeekDiagnosesHTTPFailuresAndRetries(t *testing.T) {
 				t.Fatalf("Retry-After was not honored: %v", delays)
 			}
 			assertNoSentinel(t, sentinel, err, failure)
+			if failure.ResponsePreview != "" {
+				t.Fatalf("public preview contains provider response: %q", failure.ResponsePreview)
+			}
+			if test.status == http.StatusUnauthorized && (failure.Internal == nil || !strings.Contains(failure.Internal.ResponseBody, "authorization rejected") || strings.Contains(failure.Internal.ResponseBody, sentinel)) {
+				t.Fatalf("internal response body was not retained and redacted: %#v", failure.Internal)
+			}
 		})
 	}
 }
@@ -351,6 +385,13 @@ func deepSeekResponseServer(content string) *httptest.Server {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
 		})
+	}))
+}
+
+func deepSeekRawResponseServer(raw string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, raw)
 	}))
 }
 
