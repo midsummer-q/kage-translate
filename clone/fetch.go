@@ -87,6 +87,8 @@ func fetchPage(ctx context.Context, client *http.Client, rawURL, userAgent strin
 			if err == nil {
 				return result, nil
 			}
+		} else if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
 			return fetchedPage{}, ctx.Err()
@@ -154,10 +156,30 @@ func classifyFetchedHTML(source string) fetchClass {
 		return fetchNeedsBrowser
 	}
 	visible, appRoot, scripts := inspectBody(body)
-	if visible == 0 || (visible < 80 && appRoot && scripts) {
+	if visible == 0 && !hasStaticMedia(body) {
+		return fetchNeedsBrowser
+	}
+	if visible < 80 && appRoot && scripts {
 		return fetchNeedsBrowser
 	}
 	return fetchUsableStatic
+}
+
+// hasStaticMedia distinguishes a structurally empty app shell from a static
+// page whose useful content is non-textual, such as a diagram-only page.
+func hasStaticMedia(node *html.Node) bool {
+	if node.Type == html.ElementNode {
+		switch strings.ToLower(node.Data) {
+		case "img", "picture", "svg", "video", "audio", "canvas", "iframe", "object", "embed":
+			return true
+		}
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		if hasStaticMedia(child) {
+			return true
+		}
+	}
+	return false
 }
 
 func findElement(node *html.Node, name string) *html.Node {

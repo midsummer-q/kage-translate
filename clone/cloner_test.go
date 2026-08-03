@@ -3,12 +3,15 @@ package clone
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,6 +142,129 @@ func TestCloneAutoFallsBackOnlyForDynamicPages(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(res.OutDir, "shell", "index.html")); !strings.Contains(got, "Rendered shell") {
 		t.Fatalf("shell output did not use renderer result: %s", got)
+	}
+}
+
+func TestCloneAutoRejectsOutOfScopeRedirects(t *testing.T) {
+	var externalHits atomic.Int32
+	external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		externalHits.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body>external ` + strings.Repeat("content ", 20) + `</body></html>`))
+	}))
+	defer external.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, external.URL+"/outside", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	seed, _ := urlx.ParseSeed(origin.URL)
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.PageMode = PageModeAuto
+	cfg.RespectRobots = false
+	cfg.FollowSitemap = false
+	cfg.Persist = false
+	cfg.Workers = 1
+	cfg.AssetWorkers = 1
+	res, err := New(seed, cfg, t.Logf).Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Pages != 0 || res.PageErrors != 1 {
+		t.Fatalf("pages/errors = %d/%d, want 0/1", res.Pages, res.PageErrors)
+	}
+	if externalHits.Load() != 0 {
+		t.Fatalf("external redirect was requested %d times", externalHits.Load())
+	}
+	if fileExists(filepath.Join(res.OutDir, "index.html")) {
+		t.Fatal("out-of-scope redirect content was saved")
+	}
+}
+
+func TestCloneAutoRejectsRedirectOutsideScopePrefix(t *testing.T) {
+	var outsideHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/docs/start":
+			http.Redirect(w, r, "/outside", http.StatusFound)
+		case "/outside":
+			outsideHits.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body>outside ` + strings.Repeat("content ", 20) + `</body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	seed, _ := urlx.ParseSeed(srv.URL + "/docs/start")
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.PageMode = PageModeAuto
+	cfg.ScopePrefix = "/docs"
+	cfg.RespectRobots = false
+	cfg.FollowSitemap = false
+	cfg.Persist = false
+	cfg.Workers = 1
+	res, err := New(seed, cfg, t.Logf).Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Pages != 0 || outsideHits.Load() != 0 {
+		t.Fatalf("pages/outside hits = %d/%d, want 0/0", res.Pages, outsideHits.Load())
+	}
+}
+
+func TestCrawlFailuresRedactEventsAndResultsWithoutSink(t *testing.T) {
+	const secret = "sentinel-secret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "request token="+secret, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	seed, _ := urlx.ParseSeed(srv.URL + "?token=" + secret)
+	var events []Event
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.PageMode = PageModeAuto
+	cfg.RespectRobots = false
+	cfg.FollowSitemap = false
+	cfg.Persist = false
+	cfg.Workers = 1
+	cfg.Emit = func(event Event) { events = append(events, event) }
+	res, err := New(seed, cfg, t.Logf).Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(res.Failures) != 1 || len(events) == 0 {
+		t.Fatalf("failures/events = %d/%d, want recorded failure and events", len(res.Failures), len(events))
+	}
+	if strings.Contains(fmt.Sprintf("%+v", res.Failures), secret) || strings.Contains(fmt.Sprintf("%+v", events), secret) {
+		t.Fatalf("secret reached public result or event: result=%+v events=%+v", res.Failures, events)
+	}
+}
+
+func TestEmitSerializesCallbacks(t *testing.T) {
+	seed, _ := urlx.ParseSeed("https://example.test")
+	var active, peak atomic.Int32
+	cfg := DefaultConfig()
+	cfg.Emit = func(Event) {
+		current := active.Add(1)
+		for {
+			old := peak.Load()
+			if current <= old || peak.CompareAndSwap(old, current) {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+		active.Add(-1)
+	}
+	c := New(seed, cfg, nil)
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() { c.emit(Event{Stage: "test"}) })
+	}
+	workers.Wait()
+	if peak.Load() != 1 {
+		t.Fatalf("concurrent Emit callbacks = %d, want 1", peak.Load())
 	}
 }
 

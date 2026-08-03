@@ -44,3 +44,29 @@
   command explicitly pins `PageModeBrowser`, and `clone` tests assert
   `DefaultConfig()` uses browser capture, but no separate CLI-package config
   test was added outside that allowlist.
+
+## Fix round 1
+
+- Static classification now treats an image-only (and other media-only) body as
+  usable static HTML. Dynamic fallback is limited to structurally empty bodies,
+  or a short body with both an app root and a script.
+- Redirect capture is constrained to the seed scheme, port, configured host
+  scope, and path prefix. HTTP redirects are rejected before an out-of-scope
+  request is made; browser final URLs are checked before any rewrite or write.
+- Failure URLs, reasons, details, and events are redacted before result, event,
+  custom-sink, or nil-sink boundaries. Config event callbacks are serialized.
+- Added `cli/clone_test.go`; it covers configuration construction after flag
+  overlays and asserts `PageModeBrowser` remains pinned for `kage clone`.
+- Added non-sleeping `Retry-After` unit tests for positive delta-seconds and
+  HTTP-date values, plus coverage of 408, 429, 500, 502, 503, and 504.
+
+### Fix round 1 focused verification
+
+`& C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\go\bin\go.exe test ./clone ./cli -run 'Test(Clone|FetchPage|CrawlDelay|RetryAfter|RetryableFetchStatuses|EmitSerializes)' -v`
+
+- PASS: `github.com/tamnd/kage/clone` (11.656s).
+- PASS: `github.com/tamnd/kage/cli` (3.230s).
+- The deterministic regressions cover media-only static capture, cross-host and
+  out-of-prefix redirects without requesting/saving external content, token
+  redaction in Event and Result without a diagnostics sink, serialized events,
+  browser mode after CLI overlays, and all requested retry cases.

@@ -33,6 +33,13 @@ func TestFetchPageClassifiesEmptyAndMissingBodyAsBrowser(t *testing.T) {
 	}
 }
 
+func TestFetchPageClassifiesImageOnlyBodyAsStatic(t *testing.T) {
+	source := `<html><body><img src="guide.png" alt="Guide diagram"></body></html>`
+	if got := classifyFetchedHTML(source); got != fetchUsableStatic {
+		t.Fatalf("image-only classification = %v, want static", got)
+	}
+}
+
 func TestFetchPageAcceptsHTMLAndRecordsRedirectURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/start" {
@@ -93,6 +100,31 @@ func TestFetchPageRetriesTransientStatusAndUsesRetryAfter(t *testing.T) {
 	}
 	if got.Class != fetchUsableStatic || calls.Load() != 3 {
 		t.Fatalf("class/calls = %v/%d, want static/3", got.Class, calls.Load())
+	}
+}
+
+func TestRetryAfterParsesPositiveDeltaAndHTTPDate(t *testing.T) {
+	now := time.Date(2026, time.August, 3, 12, 0, 0, 0, time.UTC)
+	if got := retryAfter("7", now); got != 7*time.Second {
+		t.Fatalf("delta Retry-After = %s, want 7s", got)
+	}
+	if got := retryAfter(now.Add(9*time.Second).Format(http.TimeFormat), now); got != 9*time.Second {
+		t.Fatalf("date Retry-After = %s, want 9s", got)
+	}
+}
+
+func TestRetryableFetchStatuses(t *testing.T) {
+	for _, code := range []int{
+		http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	} {
+		if !isRetryableFetchError(&fetchStatusError{StatusCode: code}) {
+			t.Fatalf("status %d is not retryable", code)
+		}
 	}
 }
 

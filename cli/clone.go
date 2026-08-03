@@ -99,15 +99,7 @@ func newCloneCmd() *cobra.Command {
 	return cmd
 }
 
-func runClone(ctx context.Context, arg string, f *cloneFlags) error {
-	seed, err := urlx.ParseSeed(arg)
-	if err != nil {
-		return fmt.Errorf("invalid url %q: %w", arg, err)
-	}
-	if f.crawlDelay < 0 {
-		return fmt.Errorf("--crawl-delay must be >= 0")
-	}
-
+func cloneConfig(f *cloneFlags) clone.Config {
 	cfg := clone.DefaultConfig()
 	cfg.OutDir = f.out
 	cfg.Reserved = f.reserved
@@ -158,6 +150,19 @@ func runClone(ctx context.Context, arg string, f *cloneFlags) error {
 	// clone remains browser-first by default. siteflow opts into adaptive capture
 	// through the library configuration rather than changing this established CLI.
 	cfg.PageMode = clone.PageModeBrowser
+	return cfg
+}
+
+func runClone(ctx context.Context, arg string, f *cloneFlags) error {
+	seed, err := urlx.ParseSeed(arg)
+	if err != nil {
+		return fmt.Errorf("invalid url %q: %w", arg, err)
+	}
+	if f.crawlDelay < 0 {
+		return fmt.Errorf("--crawl-delay must be >= 0")
+	}
+
+	cfg := cloneConfig(f)
 
 	logf := func(format string, args ...any) {
 		if !f.quiet {

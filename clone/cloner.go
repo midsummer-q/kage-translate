@@ -45,6 +45,7 @@ type Cloner struct {
 
 	mu         sync.Mutex
 	rendererMu sync.Mutex
+	emitMu     sync.Mutex
 	seenAssets map[string]bool
 	enqueued   int // pages offered to the queue
 
@@ -382,11 +383,11 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 // explain why a browser was, or was not, started for a page.
 func (c *Cloner) capturePage(ctx context.Context, rawURL string) (browser.RenderResult, error) {
 	if c.cfg.PageMode == PageModeAuto {
-		fetched, err := fetchPage(ctx, c.httpC, rawURL, c.cfg.UserAgent, c.cfg.Emit)
+		fetched, err := fetchPage(ctx, c.scopedHTTPClient(), rawURL, c.cfg.UserAgent, c.emit)
 		if err == nil {
 			if fetched.Class == fetchUsableStatic {
 				c.emit(Event{Stage: "decision", URL: rawURL, Message: "using static HTTP capture"})
-				return browser.RenderResult{HTML: fetched.HTML, FinalURL: fetched.FinalURL}, nil
+				return c.validateCapturedPage(browser.RenderResult{HTML: fetched.HTML, FinalURL: fetched.FinalURL})
 			}
 			c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP response is a dynamic shell; using browser fallback"})
 		} else {
@@ -405,7 +406,47 @@ func (c *Cloner) capturePage(ctx context.Context, rawURL string) (browser.Render
 		}
 	}
 	renderer := c.renderer()
-	return renderer.Render(ctx, rawURL)
+	res, err := renderer.Render(ctx, rawURL)
+	if err != nil {
+		return browser.RenderResult{}, err
+	}
+	return c.validateCapturedPage(res)
+}
+
+type redirectOutOfScopeError struct{ URL string }
+
+func (e *redirectOutOfScopeError) Error() string {
+	return "redirect outside crawl scope: " + e.URL
+}
+
+func (c *Cloner) scopedHTTPClient() *http.Client {
+	client := *c.httpC
+	prior := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !c.captureInScope(req.URL) {
+			return &redirectOutOfScopeError{URL: req.URL.String()}
+		}
+		if prior != nil {
+			return prior(req, via)
+		}
+		return nil
+	}
+	return &client
+}
+
+func (c *Cloner) validateCapturedPage(res browser.RenderResult) (browser.RenderResult, error) {
+	final, err := url.Parse(res.FinalURL)
+	if err != nil || final.Scheme == "" || final.Host == "" {
+		return browser.RenderResult{}, &redirectOutOfScopeError{URL: res.FinalURL}
+	}
+	if !c.captureInScope(final) {
+		return browser.RenderResult{}, &redirectOutOfScopeError{URL: res.FinalURL}
+	}
+	return res, nil
+}
+
+func (c *Cloner) captureInScope(u *url.URL) bool {
+	return u.Scheme == c.seed.Scheme && u.Port() == c.seed.Port() && urlx.InScope(c.seed, u, c.cfg.scope())
 }
 
 func (c *Cloner) renderer() PageRenderer {
@@ -426,9 +467,13 @@ func (c *Cloner) renderer() PageRenderer {
 }
 
 func (c *Cloner) emit(event Event) {
-	if c.cfg.Emit != nil {
-		c.cfg.Emit(event)
+	if c.cfg.Emit == nil {
+		return
 	}
+	event = redactEvent(event)
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
+	c.cfg.Emit(event)
 }
 
 // waitForCrawlDelay spaces page render starts.
@@ -498,11 +543,13 @@ func (c *Cloner) failAsset(u, referer string, err error) {
 	c.stats.assetErrors.Add(1)
 	reason := classifyError(err)
 	detail := c.recordCrawlFailure(diagnostics.StageDownload, u, err)
-	c.stats.recordFailure(Failure{Kind: "asset", URL: u, Referer: referer, Reason: reason, Detail: detail})
+	publicURL := diagnostics.Redact(u)
+	publicReferer := diagnostics.Redact(referer)
+	c.stats.recordFailure(Failure{Kind: "asset", URL: publicURL, Referer: publicReferer, Reason: reason, Detail: detail})
 	if referer != "" {
-		c.logf("asset error: %s\n    %s\n    referenced by %s", reason, u, referer)
+		c.logf("asset error: %s\n    %s\n    referenced by %s", reason, publicURL, publicReferer)
 	} else {
-		c.logf("asset error: %s\n    %s", reason, u)
+		c.logf("asset error: %s\n    %s", reason, publicURL)
 	}
 }
 
@@ -511,8 +558,9 @@ func (c *Cloner) failPage(u string, err error) {
 	c.stats.pageErrors.Add(1)
 	reason := classifyError(err)
 	detail := c.recordCrawlFailure(diagnostics.StageRender, u, err)
-	c.stats.recordFailure(Failure{Kind: "page", URL: u, Reason: reason, Detail: detail})
-	c.logf("page error: %s\n    %s", reason, u)
+	publicURL := diagnostics.Redact(u)
+	c.stats.recordFailure(Failure{Kind: "page", URL: publicURL, Reason: reason, Detail: detail})
+	c.logf("page error: %s\n    %s", reason, publicURL)
 }
 
 func (c *Cloner) recordCrawlFailure(stage diagnostics.Stage, rawURL string, err error) diagnostics.Failure {
@@ -527,12 +575,56 @@ func (c *Cloner) recordCrawlFailure(stage diagnostics.Stage, rawURL string, err 
 		Internal:  &diagnostics.Internal{CauseChain: diagnostics.CauseChain(err)},
 	}
 	setFailureStatus(&detail, err)
+	detail = redactFailure(detail)
 	if c.cfg.FailureSink != nil {
 		if recorded, sinkErr := c.cfg.FailureSink.Record(detail); sinkErr == nil {
 			detail = recorded
 		}
 	}
 	c.emit(Event{Stage: "failure", URL: rawURL, Message: detail.Message, Failure: &detail})
+	return detail
+}
+
+func redactEvent(event Event) Event {
+	event.URL = diagnostics.Redact(event.URL)
+	event.Message = diagnostics.Redact(event.Message)
+	if event.Failure != nil {
+		detail := redactFailure(*event.Failure)
+		event.Failure = &detail
+	}
+	return event
+}
+
+func redactFailure(detail diagnostics.Failure) diagnostics.Failure {
+	detail.RunID = diagnostics.Redact(detail.RunID)
+	detail.URL = diagnostics.Redact(detail.URL)
+	detail.RelPath = diagnostics.Redact(detail.RelPath)
+	detail.Code = diagnostics.Redact(detail.Code)
+	detail.Subcode = diagnostics.Redact(detail.Subcode)
+	detail.Message = diagnostics.Redact(detail.Message)
+	detail.Cause = diagnostics.Redact(detail.Cause)
+	detail.ResponsePreview = diagnostics.Preview(detail.ResponsePreview, 1024)
+	for i := range detail.Attempts {
+		detail.Attempts[i].Action = diagnostics.Redact(detail.Attempts[i].Action)
+		detail.Attempts[i].Outcome = diagnostics.Redact(detail.Attempts[i].Outcome)
+	}
+	for i := range detail.Advice {
+		detail.Advice[i] = diagnostics.Redact(detail.Advice[i])
+	}
+	if detail.Internal != nil {
+		internal := *detail.Internal
+		for i := range internal.CauseChain {
+			internal.CauseChain[i] = diagnostics.Redact(internal.CauseChain[i])
+		}
+		if internal.Headers != nil {
+			internal.Headers = make(map[string]string, len(detail.Internal.Headers))
+			for key, value := range detail.Internal.Headers {
+				internal.Headers[diagnostics.Redact(key)] = diagnostics.Redact(value)
+			}
+		}
+		internal.ResponseBody = diagnostics.Redact(internal.ResponseBody)
+		detail.Internal = &internal
+	}
 	return detail
 }
 
@@ -571,7 +663,7 @@ func classifyError(err error) string {
 	}
 	var se *asset.StatusError
 	if errors.As(err, &se) {
-		return se.Error()
+		return diagnostics.Redact(se.Error())
 	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -579,7 +671,7 @@ func classifyError(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	}
-	return err.Error()
+	return diagnostics.Redact(err.Error())
 }
 
 // enqueuePage offers a page URL to the frontier, honouring the visited set, the
