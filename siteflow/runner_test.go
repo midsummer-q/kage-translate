@@ -56,6 +56,140 @@ func TestPublicCloneSummaryUsesUncappedFailureTotal(t *testing.T) {
 	}
 }
 
+func TestWorkspaceIdentityRejectsDifferentSeedAndCaptureFingerprint(t *testing.T) {
+	root := t.TempDir()
+	first, err := urlx.ParseSeed("https://example.test/docs/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := urlx.ParseSeed("https://other.test/docs/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, "workflow.json")
+	if err := ensureWorkspaceIdentity(marker, first.String(), "capture-a"); err != nil {
+		t.Fatalf("initial identity: %v", err)
+	}
+	if err := ensureWorkspaceIdentity(marker, first.String(), "capture-a"); err != nil {
+		t.Fatalf("matching identity: %v", err)
+	}
+	if err := ensureWorkspaceIdentity(marker, first.String(), "capture-b"); err == nil {
+		t.Fatal("changed capture fingerprint was accepted")
+	}
+	if err := ensureWorkspaceIdentity(marker, second.String(), "capture-a"); err == nil {
+		t.Fatal("different seed was accepted")
+	}
+}
+
+func TestCaptureFingerprintIsDeterministicAndTracksCaptureOverrides(t *testing.T) {
+	base := clone.DefaultConfig()
+	if first, second := captureFingerprint(base), captureFingerprint(base); first != second {
+		t.Fatalf("fingerprint is not deterministic: %q != %q", first, second)
+	}
+	changed := base
+	changed.ScopePrefix = "/docs/"
+	if captureFingerprint(base) == captureFingerprint(changed) {
+		t.Fatal("scope override did not alter fingerprint")
+	}
+	changed = base
+	changed.MaxPages++
+	if captureFingerprint(base) == captureFingerprint(changed) {
+		t.Fatal("page limit did not alter fingerprint")
+	}
+	changed = base
+	changed.BrowserPages++
+	if captureFingerprint(base) == captureFingerprint(changed) {
+		t.Fatal("browser worker limit did not alter fingerprint")
+	}
+	changed = base
+	changed.CrawlDelay = time.Second
+	if captureFingerprint(base) == captureFingerprint(changed) {
+		t.Fatal("crawl delay did not alter fingerprint")
+	}
+}
+
+func TestRunRejectsSameSiteCaptureOverrideAndDifferentSiteWithoutTouchingPublicFiles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><main><p>This page has enough useful static prose to establish a deterministic private capture identity.</p></main></body></html>`))
+	}))
+	defer server.Close()
+	out := filepath.Join(t.TempDir(), "shared-output")
+	cfg := DefaultConfig(server.URL, out)
+	cfg.HTTPClient = server.Client()
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
+	if _, err := Run(context.Background(), cfg, &workflowProvider{}, nil); err != nil {
+		t.Fatalf("initial run: %v", err)
+	}
+	index := filepath.Join(out, "index.html")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "user-notes.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	override := cfg
+	override.Overrides.MaxPagesSet, override.Overrides.MaxPages = true, 1
+	if _, err := Run(context.Background(), override, &workflowProvider{}, nil); err == nil || !strings.Contains(err.Error(), "capture settings differ") {
+		t.Fatalf("same-site override error = %v", err)
+	}
+	different := DefaultConfig("https://other.test/", out)
+	if _, err := Run(context.Background(), different, nil, nil); err == nil || !strings.Contains(err.Error(), "different site") {
+		t.Fatalf("different-site error = %v", err)
+	}
+	after, err := os.ReadFile(index)
+	if err != nil || string(after) != string(before) || !fileContains(filepath.Join(out, "user-notes.txt"), "keep") {
+		t.Fatalf("public output changed after rejected run: index=%q notes=%v err=%v", after, fileContains(filepath.Join(out, "user-notes.txt"), "keep"), err)
+	}
+}
+
+func TestPublishMirrorReplacesOnlyPriorManagedFiles(t *testing.T) {
+	staging, public := t.TempDir(), t.TempDir()
+	write := func(root, rel, text string) {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(staging, "old/index.html", "old")
+	write(staging, "keep/index.html", "first")
+	if err := publishMirror(staging, public, nil); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	write(public, "notes.txt", "user-owned")
+	if err := os.Remove(filepath.Join(staging, "old", "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	write(staging, "keep/index.html", "second")
+	if err := publishMirror(staging, public, nil); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(public, "old", "index.html")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale managed page remains: %v", err)
+	}
+	if !fileContains(filepath.Join(public, "keep", "index.html"), "second") {
+		t.Fatal("current managed page was not updated")
+	}
+	if !fileContains(filepath.Join(public, "notes.txt"), "user-owned") {
+		t.Fatal("user-owned file was removed")
+	}
+}
+
+func TestRejectLegacyPublicTranslationStateHandlesCaseVariants(t *testing.T) {
+	root := t.TempDir()
+	legacy := filepath.Join(root, "_KAGE", "TrAnSlAtE")
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := rejectLegacyPublicTranslationState(root); err == nil {
+		t.Fatal("case-variant private staging was accepted")
+	}
+}
+
 func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -267,13 +401,22 @@ func TestPublishMirrorExcludesCaseVariantInternalAndReportRoots(t *testing.T) {
 func TestPublishMirrorRemovesOnlyVerifiedInScopeCaptureFailure(t *testing.T) {
 	root := t.TempDir()
 	staging, public := filepath.Join(root, "stage"), filepath.Join(root, "public")
-	for _, path := range []string{filepath.Join(staging, "bad", "index.html"), filepath.Join(public, "bad", "index.html"), filepath.Join(public, "keep.html")} {
+	for _, path := range []string{filepath.Join(staging, "bad", "index.html")} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.MkdirAll(public, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishMirror(staging, public, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(public, "keep.html"), []byte("user"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if err := publishMirror(staging, public, map[string]bool{"bad/index.html": true}); err != nil {
 		t.Fatal(err)

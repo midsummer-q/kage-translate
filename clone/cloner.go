@@ -35,13 +35,16 @@ type Cloner struct {
 	outRoot  string
 	statePth string
 
-	pool   PageRenderer
-	dl     *asset.Downloader
-	httpC  *http.Client
-	robots *robots.Matcher
-	front  *frontier
-	stats  stats
-	logf   Logf
+	pool PageRenderer
+	// ownsRenderer distinguishes an internally created browser pool from a
+	// caller-supplied renderer. The caller retains the latter across runs.
+	ownsRenderer bool
+	dl           *asset.Downloader
+	httpC        *http.Client
+	robots       *robots.Matcher
+	front        *frontier
+	stats        stats
+	logf         Logf
 
 	mu         sync.Mutex
 	rendererMu sync.Mutex
@@ -152,7 +155,7 @@ func (c *Cloner) Run(ctx context.Context) (Result, error) {
 	}
 
 	defer func() {
-		if c.pool != nil {
+		if c.ownsRenderer && c.pool != nil {
 			_ = c.pool.Close()
 		}
 	}()
@@ -321,7 +324,7 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 			}
 			return
 		}
-		c.failPage(j.u.String(), fmt.Errorf("render: %w", err))
+		c.failPage(captureFailureStage(err), j.u.String(), err)
 		return
 	}
 	sourceURL := j.u
@@ -331,7 +334,7 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 
 	root, err := html.Parse(strings.NewReader(res.HTML))
 	if err != nil {
-		c.failPage(j.u.String(), fmt.Errorf("parse: %w", err))
+		c.failPage(diagnostics.StageRender, j.u.String(), fmt.Errorf("parse: %w", err))
 		return
 	}
 
@@ -366,12 +369,12 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 
 	var buf strings.Builder
 	if err := html.Render(&buf, root); err != nil {
-		c.failPage(j.u.String(), fmt.Errorf("render html: %w", err))
+		c.failPage(diagnostics.StageRender, j.u.String(), fmt.Errorf("render html: %w", err))
 		return
 	}
 	deduped, err := c.writePage(localFile, []byte(buf.String()))
 	if err != nil {
-		c.failPage(j.u.String(), fmt.Errorf("write %s: %w", localFile, err))
+		c.failPage(diagnostics.StageRender, j.u.String(), fmt.Errorf("write %s: %w", localFile, err))
 		return
 	}
 	c.front.markVisited(key)
@@ -387,19 +390,23 @@ func (c *Cloner) capturePage(ctx context.Context, rawURL string) (browser.Render
 		if err == nil {
 			if fetched.Class == fetchUsableStatic {
 				c.emit(Event{Stage: "decision", URL: rawURL, Message: "using static HTTP capture"})
-				return c.validateCapturedPage(browser.RenderResult{HTML: fetched.HTML, FinalURL: fetched.FinalURL})
+				result, validateErr := c.validateCapturedPage(browser.RenderResult{HTML: fetched.HTML, FinalURL: fetched.FinalURL})
+				if validateErr != nil {
+					return browser.RenderResult{}, &captureError{stage: diagnostics.StageDownload, err: validateErr}
+				}
+				return result, nil
 			}
 			c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP response is a dynamic shell; using browser fallback"})
 		} else {
 			var notHTML *fetchNotHTMLError
 			if errors.As(err, &notHTML) {
-				return browser.RenderResult{}, err
+				return browser.RenderResult{}, &captureError{stage: diagnostics.StageDownload, err: err}
 			}
 			var validation *fetchValidationError
 			if errors.As(err, &validation) {
 				c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP static validation failed; using browser fallback"})
 			} else if !isRetryableFetchError(err) {
-				return browser.RenderResult{}, err
+				return browser.RenderResult{}, &captureError{stage: diagnostics.StageDownload, err: err}
 			} else {
 				c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP retries exhausted; using browser fallback"})
 			}
@@ -408,9 +415,32 @@ func (c *Cloner) capturePage(ctx context.Context, rawURL string) (browser.Render
 	renderer := c.renderer()
 	res, err := renderer.Render(ctx, rawURL)
 	if err != nil {
-		return browser.RenderResult{}, err
+		return browser.RenderResult{}, &captureError{stage: diagnostics.StageRender, err: err}
 	}
-	return c.validateCapturedPage(res)
+	result, validateErr := c.validateCapturedPage(res)
+	if validateErr != nil {
+		return browser.RenderResult{}, &captureError{stage: diagnostics.StageDownload, err: validateErr}
+	}
+	return result, nil
+}
+
+// captureError preserves the failure provenance across the capture boundary.
+// An HTTP probe (including redirects) is a download failure; only a renderer
+// operation itself belongs to the render stage.
+type captureError struct {
+	stage diagnostics.Stage
+	err   error
+}
+
+func (e *captureError) Error() string { return e.err.Error() }
+func (e *captureError) Unwrap() error { return e.err }
+
+func captureFailureStage(err error) diagnostics.Stage {
+	var captured *captureError
+	if errors.As(err, &captured) {
+		return captured.stage
+	}
+	return diagnostics.StageRender
 }
 
 type redirectOutOfScopeError struct{ URL string }
@@ -462,6 +492,7 @@ func (c *Cloner) renderer() PageRenderer {
 			ChromeBin:     c.cfg.ChromeBin,
 			ControlURL:    c.cfg.ControlURL,
 		})
+		c.ownsRenderer = true
 	}
 	return c.pool
 }
@@ -554,10 +585,10 @@ func (c *Cloner) failAsset(u, referer string, err error) {
 }
 
 // failPage records and logs a failed page.
-func (c *Cloner) failPage(u string, err error) {
+func (c *Cloner) failPage(stage diagnostics.Stage, u string, err error) {
 	c.stats.pageErrors.Add(1)
 	reason := classifyError(err)
-	detail := c.recordCrawlFailure(diagnostics.StageRender, u, err)
+	detail := c.recordCrawlFailure(stage, u, err)
 	publicURL := diagnostics.Redact(u)
 	c.stats.recordFailure(Failure{Kind: "page", URL: publicURL, Reason: reason, Detail: detail})
 	c.logf("page error: %s\n    %s", reason, publicURL)

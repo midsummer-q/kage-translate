@@ -2,14 +2,21 @@ package siteflow
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
+
+type publishManifest struct {
+	SchemaVersion int      `json:"schema_version"`
+	Files         []string `json:"files"`
+}
 
 // publishMirror atomically copies translated public files without exposing
 // workflow metadata. Failed HTML pages are removed only as verified files.
@@ -23,7 +30,12 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 	if err := rejectLegacyPublicTranslationState(publicRoot); err != nil {
 		return err
 	}
-	err := filepath.WalkDir(staging, func(path string, entry fs.DirEntry, walkErr error) error {
+	previous, err := loadPublishManifest(publicRoot)
+	if err != nil {
+		return err
+	}
+	current := make(map[string]string)
+	err = filepath.WalkDir(staging, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("translated staging could not be inspected")
 		}
@@ -51,28 +63,82 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		if excludedPublicPath(relSlash) || failed[relSlash] {
 			return nil
 		}
-		return atomicCopy(path, filepath.Join(publicRoot, rel))
+		current[relSlash] = path
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	for rel := range failed {
-		if !safePublishPath(filepath.FromSlash(rel)) {
-			return fmt.Errorf("failed translated path is unsafe")
+	files := make([]string, 0, len(current))
+	for rel := range current {
+		files = append(files, rel)
+	}
+	sort.Strings(files)
+	for _, rel := range files {
+		if err := atomicCopy(current[rel], filepath.Join(publicRoot, filepath.FromSlash(rel))); err != nil {
+			return err
 		}
-		path := filepath.Join(publicRoot, filepath.FromSlash(rel))
-		info, statErr := os.Lstat(path)
-		if errors.Is(statErr, fs.ErrNotExist) {
+	}
+	for _, rel := range previous.Files {
+		if _, stillCurrent := current[rel]; stillCurrent {
 			continue
 		}
-		if statErr != nil {
-			return fmt.Errorf("published failed page could not be inspected")
+		if err := removeManagedPublishedFile(publicRoot, rel); err != nil {
+			return err
 		}
-		if info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
-			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("remove stale published page: %w", err)
-			}
+	}
+	if err := savePublishManifest(publicRoot, publishManifest{SchemaVersion: 1, Files: files}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func publishManifestPath(root string) string {
+	return filepath.Join(root, ".kage", "publish-manifest.json")
+}
+
+func loadPublishManifest(root string) (publishManifest, error) {
+	data, err := os.ReadFile(publishManifestPath(root))
+	if errors.Is(err, fs.ErrNotExist) {
+		return publishManifest{}, nil
+	}
+	if err != nil {
+		return publishManifest{}, fmt.Errorf("published manifest could not be read")
+	}
+	var manifest publishManifest
+	if json.Unmarshal(data, &manifest) != nil || manifest.SchemaVersion != 1 {
+		return publishManifest{}, fmt.Errorf("published manifest is invalid")
+	}
+	for _, rel := range manifest.Files {
+		if !safePublishPath(filepath.FromSlash(rel)) {
+			return publishManifest{}, fmt.Errorf("published manifest contains an unsafe path")
 		}
+	}
+	return manifest, nil
+}
+
+func savePublishManifest(root string, manifest publishManifest) error {
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(publishManifestPath(root), append(data, '\n'))
+}
+
+func removeManagedPublishedFile(root, rel string) error {
+	if !safePublishPath(filepath.FromSlash(rel)) {
+		return fmt.Errorf("published manifest contains an unsafe path")
+	}
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("stale managed published file is unsafe")
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove stale published page: %w", err)
 	}
 	return nil
 }
@@ -85,27 +151,42 @@ func rejectLegacyPublicTranslationState(publicRoot string) error {
 	if err != nil {
 		return fmt.Errorf("published private state could not be resolved")
 	}
-	privateRoot := filepath.Join(root, "_kage", "translate")
-	rel, err := filepath.Rel(root, privateRoot)
-	if err != nil || rel != filepath.Join("_kage", "translate") {
-		return fmt.Errorf("published private state path is unsafe")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return fmt.Errorf("published private state could not be inspected")
 	}
-	assetRoot := filepath.Dir(privateRoot)
-	info, err := os.Lstat(assetRoot)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Name(), "_kage") {
+			continue
+		}
+		assetRoot := filepath.Join(root, entry.Name())
+		info, statErr := os.Lstat(assetRoot)
+		if statErr != nil {
+			return fmt.Errorf("published asset root is unsafe")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("published asset root is unsafe")
+		}
+		if !info.IsDir() {
+			continue
+		}
+		children, readErr := os.ReadDir(assetRoot)
+		if readErr != nil {
+			return fmt.Errorf("published asset root is unsafe")
+		}
+		for _, child := range children {
+			if !strings.EqualFold(child.Name(), "translate") {
+				continue
+			}
+			privateRoot := filepath.Join(assetRoot, child.Name())
+			privateInfo, privateErr := os.Lstat(privateRoot)
+			if privateErr != nil || privateInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("published private state is unsafe")
+			}
+			return fmt.Errorf("published private translator state must be removed before publishing")
+		}
 	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("published asset root is unsafe")
-	}
-	info, err = os.Lstat(privateRoot)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("published private state is unsafe")
-	}
-	return fmt.Errorf("published private translator state must be removed before publishing")
+	return nil
 }
 
 func excludedPublicPath(rel string) bool {

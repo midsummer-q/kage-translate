@@ -3,6 +3,7 @@ package clone
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -111,6 +112,67 @@ func (r *fakeRenderer) Render(_ context.Context, rawURL string) (browser.RenderR
 }
 
 func (r *fakeRenderer) Close() error { return nil }
+
+type closeAwareRenderer struct {
+	closed bool
+	calls  int
+	html   string
+}
+
+func (r *closeAwareRenderer) Render(_ context.Context, rawURL string) (browser.RenderResult, error) {
+	if r.closed {
+		return browser.RenderResult{}, errors.New("renderer was closed")
+	}
+	r.calls++
+	return browser.RenderResult{HTML: r.html, FinalURL: rawURL}, nil
+}
+
+func (r *closeAwareRenderer) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestCallerRendererRemainsOpenAcrossCloneRuns(t *testing.T) {
+	seed, _ := urlx.ParseSeed("https://example.test/")
+	renderer := &closeAwareRenderer{html: `<html><body><p>rendered</p></body></html>`}
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.Renderer = renderer
+	cfg.RespectRobots = false
+	cfg.FollowSitemap = false
+	cfg.Persist = false
+	cfg.Workers, cfg.AssetWorkers = 1, 1
+	for attempt := 0; attempt < 2; attempt++ {
+		cfg.Refresh = attempt > 0
+		if _, err := New(seed, cfg, nil).Run(context.Background()); err != nil {
+			t.Fatalf("run %d: %v", attempt+1, err)
+		}
+	}
+	if renderer.closed || renderer.calls != 2 {
+		t.Fatalf("caller renderer closed=%v calls=%d", renderer.closed, renderer.calls)
+	}
+}
+
+func TestHTTPFailuresUseDownloadStage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "denied", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	seed, _ := urlx.ParseSeed(srv.URL)
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.PageMode = PageModeAuto
+	cfg.HTTPClient = srv.Client()
+	cfg.RespectRobots, cfg.FollowSitemap, cfg.Persist = false, false, false
+	cfg.Workers, cfg.AssetWorkers = 1, 1
+	result, err := New(seed, cfg, nil).Run(context.Background())
+	if err != nil || len(result.Failures) != 1 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if result.Failures[0].Detail.Stage != diagnostics.StageDownload || result.Failures[0].Detail.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("failure=%+v", result.Failures[0].Detail)
+	}
+}
 
 func TestCloneAutoFallsBackOnlyForDynamicPages(t *testing.T) {
 	static := `<html><body><h1>Static page</h1><p>` + strings.Repeat("useful text ", 20) + `</p><a href="/shell">shell</a></body></html>`
