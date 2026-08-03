@@ -128,11 +128,17 @@ func (c *Cloner) Run(ctx context.Context) (Result, error) {
 	}
 	// Refresh re-renders every page in place, so it deliberately skips loading
 	// the prior visited set; everything else resumes from where it left off.
+	var restored []pendingPage
 	if c.cfg.Resume && !c.cfg.Refresh {
-		if err := c.front.load(c.statePth); err != nil {
+		var err error
+		restored, err = c.front.load(c.statePth)
+		if err != nil {
 			c.logf("resume: could not load state: %v", err)
 		} else if n := c.front.visitedCount(); n > 0 {
 			c.logf("resume: %d pages already done", n)
+		}
+		if len(restored) > 0 {
+			c.logf("resume: %d pages pending", len(restored))
 		}
 	}
 
@@ -171,6 +177,18 @@ func (c *Cloner) Run(ctx context.Context) (Result, error) {
 
 	// Seed.
 	c.enqueuePage(ctx, c.seed, 0)
+	for _, page := range restored {
+		u, err := url.Parse(page.URL)
+		if err != nil {
+			c.logf("resume: invalid pending URL %q: %v", page.URL, err)
+			continue
+		}
+		if !urlx.InScope(c.seed, u, c.cfg.scope()) || !urlx.LikelyPage(u) {
+			c.logf("resume: pending URL is no longer in scope: %s", u.String())
+			continue
+		}
+		c.enqueuePage(ctx, u, page.Depth)
+	}
 	if c.cfg.FollowSitemap {
 		c.seedSitemaps(ctx)
 	}
@@ -446,7 +464,7 @@ func (c *Cloner) enqueuePage(ctx context.Context, u *url.URL, depth int) bool {
 	if c.front.isVisited(key) {
 		return false
 	}
-	if !c.front.offer(key) {
+	if !c.front.offer(key, pendingPage{URL: u.String(), Depth: depth}) {
 		return false
 	}
 	c.mu.Lock()

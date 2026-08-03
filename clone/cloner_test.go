@@ -2,6 +2,7 @@ package clone
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -270,6 +271,55 @@ func TestCloneResumeSkipsVisited(t *testing.T) {
 	}
 	if res2.Pages != 0 {
 		t.Fatalf("resume should skip all visited pages, but rendered %d", res2.Pages)
+	}
+}
+
+func TestCloneResumeRestoresPendingPages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("resume test drives Chrome; skipped under -short")
+	}
+	if _, ok := browser.LookChrome(); !ok {
+		t.Skip("no Chrome/Chromium found; skipping resume test")
+	}
+
+	srv := testSite(t)
+	defer srv.Close()
+	seed, _ := urlx.ParseSeed(srv.URL)
+
+	out := t.TempDir()
+	statePath := filepath.Join(out, seed.Hostname(), "_kage", "state.json")
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		t.Fatalf("create state dir: %v", err)
+	}
+	stateData, err := json.Marshal(map[string]any{
+		"visited": []string{"index.html"},
+		"pending": []map[string]any{{
+			"url":   srv.URL + "/about",
+			"depth": 1,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	if err := os.WriteFile(statePath, stateData, 0o644); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.OutDir = out
+	cfg.Settle = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	res, err := New(seed, cfg, t.Logf).Run(ctx)
+	if err != nil {
+		t.Fatalf("resume run: %v", err)
+	}
+	if res.Pages != 1 {
+		t.Fatalf("resume rendered %d pages, want only the pending page", res.Pages)
+	}
+	if !fileExists(filepath.Join(out, seed.Hostname(), "about", "index.html")) {
+		t.Fatal("pending page was not written")
 	}
 }
 
