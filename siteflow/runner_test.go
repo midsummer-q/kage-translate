@@ -1,0 +1,278 @@
+package siteflow
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/tamnd/kage/browser"
+	"github.com/tamnd/kage/translate"
+	"github.com/tamnd/kage/urlx"
+)
+
+func TestResolveLayoutCreatesSeparatedPrivateAndPublicRoots(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "cmake-zh")
+	layout, err := ResolveLayout(DefaultConfig("https://cmake.org/", out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layout.PublicRoot != out ||
+		layout.SourceRoot != filepath.Join(out, ".kage", "source") ||
+		layout.TranslatedRoot != filepath.Join(out, ".kage", "translated") ||
+		layout.DiagnosticsRoot != filepath.Join(out, ".kage", "diagnostics") ||
+		layout.ReportErrorsRoot != filepath.Join(out, "reports", "errors") {
+		t.Fatalf("layout=%+v", layout)
+	}
+	if err := EnsureLayout(layout); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), "/.kage/") != 1 {
+		t.Fatalf("gitignore=%q", data)
+	}
+}
+
+func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><main><h1>Hello</h1><p>This static page has enough useful source text to remain a static capture in automatic mode.</p><a href="/shell">Shell</a><img src="/logo.png"></main></body></html>`))
+		case "/shell":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><div id="app"></div><script src="/app.js"></script></body></html>`))
+		case "/logo.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("asset"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "cmake-zh"))
+	cfg.HTTPClient = server.Client()
+	cfg.Renderer = &workflowRenderer{html: `<html><body><main><h1>Rendered shell</h1><p>Rendered content for the browser fallback.</p></main></body></html>`}
+	provider := &workflowProvider{}
+	var events []Event
+	summary, err := Run(context.Background(), cfg, provider, func(event Event) { events = append(events, event) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Translation.Cancelled || len(summary.Translation.Failed) != 0 {
+		t.Fatalf("summary=%+v", summary)
+	}
+	if !fileContains(filepath.Join(cfg.OutDir, "index.html"), "中文") {
+		t.Fatal("missing published translation")
+	}
+	layout, err := ResolveLayout(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := urlx.ParseSeed(cfg.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceIndex := filepath.Join(layout.SourceRoot, seed.Hostname(), "index.html")
+	if !fileExists(sourceIndex) {
+		t.Fatal("missing private source mirror")
+	}
+	if !fileExists(filepath.Join(cfg.OutDir, ".kage", "diagnostics")) {
+		t.Fatal("missing diagnostics directory")
+	}
+	if fileExists(filepath.Join(cfg.OutDir, "_kage", "translate", "state.json")) {
+		t.Fatal("published private translation metadata")
+	}
+	if len(events) == 0 || events[len(events)-1].Phase != "complete" {
+		t.Fatalf("events=%+v", events)
+	}
+}
+
+func TestRunResumesCaptureAndTranslationWithoutFreshRequests(t *testing.T) {
+	var mu sync.Mutex
+	pageRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			mu.Lock()
+			pageRequests++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><main><h1>Hello</h1><p>This static page has enough useful source text to remain a static capture in automatic mode.</p></main></body></html>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "resume"))
+	cfg.HTTPClient = server.Client()
+	provider := &workflowProvider{}
+	if _, err := Run(context.Background(), cfg, provider, nil); err != nil {
+		t.Fatal(err)
+	}
+	provider.mu.Lock()
+	firstCalls := provider.calls
+	provider.mu.Unlock()
+	mu.Lock()
+	firstRequests := pageRequests
+	mu.Unlock()
+	if _, err := Run(context.Background(), cfg, provider, nil); err != nil {
+		t.Fatal(err)
+	}
+	provider.mu.Lock()
+	secondCalls := provider.calls
+	provider.mu.Unlock()
+	mu.Lock()
+	secondRequests := pageRequests
+	mu.Unlock()
+	if secondCalls != firstCalls {
+		t.Fatalf("provider calls %d -> %d", firstCalls, secondCalls)
+	}
+	if secondRequests != firstRequests {
+		t.Fatalf("static requests %d -> %d", firstRequests, secondRequests)
+	}
+}
+
+func TestRunRetryFailedTranslatesOnlyPreviouslyFailedPath(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`<html><body><main><p>This index contains enough useful static prose to be captured without a browser during this deterministic retry test.</p><a href="/good">good</a><a href="/bad">bad</a></main></body></html>`))
+		case "/good":
+			_, _ = w.Write([]byte(`<html><body><main><h1>GOOD</h1><p>This good page has enough useful static prose for automatic capture.</p></main></body></html>`))
+		case "/bad":
+			_, _ = w.Write([]byte(`<html><body><main><h1>BAD</h1><p>This bad page has enough useful static prose for automatic capture.</p></main></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "retry"))
+	cfg.HTTPClient = server.Client()
+	provider := &retryProvider{failBad: true}
+	first, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Translation.Failed) != 1 || first.Translation.Failed[0] != "bad/index.html" {
+		t.Fatalf("first report=%+v", first.Translation)
+	}
+	provider.reset(false)
+	cfg.RetryFailed = true
+	second, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Translation.Failed) != 0 || !fileContains(filepath.Join(cfg.OutDir, "bad", "index.html"), "中文") {
+		t.Fatalf("second=%+v", second.Translation)
+	}
+	for _, text := range provider.texts() {
+		if !strings.Contains(text, "BAD") {
+			t.Fatalf("non-failed page reached provider: %q", text)
+		}
+	}
+}
+
+func TestRunPersistsCancelledSummary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><main><h1>Hello</h1><p>This static page has enough useful source text to remain a static capture in automatic mode.</p></main></body></html>`))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "cancelled"))
+	cfg.HTTPClient = server.Client()
+	summary, err := Run(ctx, cfg, cancelProvider{cancel: cancel}, nil)
+	if !errors.Is(err, context.Canceled) || !summary.Cancelled || !summary.Translation.Cancelled {
+		t.Fatalf("summary=%+v err=%v", summary, err)
+	}
+	if !fileContains(filepath.Join(cfg.OutDir, "reports", "summary.json"), `"cancelled": true`) {
+		t.Fatal("missing persisted cancellation summary")
+	}
+}
+
+type workflowRenderer struct{ html string }
+
+func (r *workflowRenderer) Render(_ context.Context, rawURL string) (browser.RenderResult, error) {
+	return browser.RenderResult{HTML: r.html, FinalURL: rawURL}, nil
+}
+func (r *workflowRenderer) Close() error { return nil }
+
+type workflowProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+type retryProvider struct {
+	mu      sync.Mutex
+	failBad bool
+	seen    []string
+}
+
+type cancelProvider struct{ cancel context.CancelFunc }
+
+func (p cancelProvider) Translate(ctx context.Context, _ []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+	p.cancel()
+	<-ctx.Done()
+	return translate.BatchResult{}, ctx.Err()
+}
+
+func (p *retryProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, segment := range segments {
+		p.seen = append(p.seen, segment.Text)
+		if p.failBad && strings.Contains(segment.Text, "BAD") {
+			return translate.BatchResult{APIRequests: 1}, &translate.ProviderError{Kind: translate.ProviderErrorResponseValidation}
+		}
+	}
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = strings.ReplaceAll(segment.Text, "BAD", "中文")
+	}
+	return translate.BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+func (p *retryProvider) reset(failBad bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failBad = failBad
+	p.seen = nil
+}
+
+func (p *retryProvider) texts() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.seen...)
+}
+
+func (p *workflowProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if len(segments) > 1 {
+		return translate.BatchResult{APIRequests: 1}, &translate.ProviderError{Kind: translate.ProviderErrorResponseValidation}
+	}
+	text := strings.ReplaceAll(segments[0].Text, "Hello", "中文")
+	return translate.BatchResult{Translations: map[string]string{segments[0].ID: text}, APIRequests: 1}, nil
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && (info.Mode().IsRegular() || info.IsDir())
+}
+
+func fileContains(path, text string) bool {
+	data, err := os.ReadFile(path)
+	return err == nil && strings.Contains(string(data), text)
+}
