@@ -140,6 +140,49 @@ func TestRunRejectsIncompatibleResumeBeforeProviderCalls(t *testing.T) {
 	}
 }
 
+func TestRunAllowReconfigureReprocessesPages(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeRunnerFixture(t, source)
+	cfg := runnerConfig(source, out)
+	if _, err := Run(context.Background(), cfg, &fakeProvider{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	reconfigured := &fakeProvider{}
+	cfg.Model = "different-model"
+	cfg.AllowReconfigure = true
+	result, err := Run(context.Background(), cfg, reconfigured, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Succeeded) != 2 || reconfigured.callCount() != 2 {
+		t.Fatalf("result=%+v provider calls=%d", result.Report, reconfigured.callCount())
+	}
+	state, err := LoadRunState(out)
+	snapshot, exists, snapshotErr := LoadConfigSnapshot(out)
+	if snapshotErr != nil || !exists || snapshot.Model != "different-model" || err != nil || state.Pages["selected/a.html"].ConfigFingerprint != snapshot.Fingerprint {
+		t.Fatalf("state=%+v err=%v snapshot=%+v exists=%v snapshotErr=%v", state, err, snapshot, exists, snapshotErr)
+	}
+}
+
+func TestRunReturnsSortedScopeDecisions(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	writeTestFile(t, filepath.Join(source, "z.html"), `<body><main><p>z text</p></main></body>`)
+	writeTestFile(t, filepath.Join(source, "a.html"), `<body><main><p>a text</p></main></body>`)
+	cfg := DefaultConfig(source)
+	cfg.OutDir = filepath.Join(root, "out")
+	cfg.Workers = 2
+	result, err := Run(context.Background(), cfg, &fakeProvider{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.ScopeDecisions) != 2 || result.ScopeDecisions[0].RelPath != "a.html" || result.ScopeDecisions[1].RelPath != "z.html" {
+		t.Fatalf("decisions=%+v", result.ScopeDecisions)
+	}
+}
+
 func TestRunPersistsCancellationAndResumes(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")

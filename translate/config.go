@@ -22,22 +22,24 @@ const (
 
 // Config is the complete non-secret configuration for one translation run.
 type Config struct {
-	SourceDir      string
-	OutDir         string
-	TargetLanguage string
-	Selector       string
-	Scope          Scope
-	MaxPages       int
-	Include        []string
-	Exclude        []string
-	ExactPaths     []string
-	GlossaryPath   string
-	Model          string
-	BatchSize      int
-	Workers        int
-	Reserved       string
-	FailureSink    diagnostics.Sink
-	RunID          string
+	SourceDir        string
+	OutDir           string
+	TargetLanguage   string
+	Selector         string
+	ProfileRule      ContentRule
+	AllowReconfigure bool
+	Scope            Scope
+	MaxPages         int
+	Include          []string
+	Exclude          []string
+	ExactPaths       []string
+	GlossaryPath     string
+	Model            string
+	BatchSize        int
+	Workers          int
+	Reserved         string
+	FailureSink      diagnostics.Sink
+	RunID            string
 }
 
 // DefaultConfig returns conservative defaults for a Chinese translation.

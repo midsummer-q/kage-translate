@@ -174,6 +174,78 @@ func TestFindContentRootsRejectsShortCandidate(t *testing.T) {
 	}
 }
 
+func TestFindContentRootsDetailedExplainsRejectedCandidates(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><nav>`+strings.Repeat("link ", 30)+`</nav><main><h1>Title</h1><p>`+strings.Repeat("text ", 40)+`</p></main></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, DefaultConfig(t.TempDir()))
+	if err != nil || len(roots) != 1 {
+		t.Fatalf("roots=%d decision=%+v err=%v", len(roots), decision, err)
+	}
+	if decision.Strategy != "semantic" || decision.Rule.Kind != "main" {
+		t.Fatalf("decision=%+v", decision)
+	}
+	if len(decision.Candidates) == 0 {
+		t.Fatal("missing candidate evidence")
+	}
+}
+
+func TestFindContentRootsDetailedRecordsExplicitSelector(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><main><p>`+scopeLongText()+`</p></main><div id="content"><p>`+scopeLongText()+`</p></div></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, Selector: "#content"})
+	if err != nil || len(roots) != 1 || attrValue(roots[0], "id") != "content" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if decision.Strategy != "selector" || decision.Rule != (ContentRule{Kind: "selector", Value: "#content"}) {
+		t.Fatalf("decision=%+v", decision)
+	}
+}
+
+func TestFindContentRootsDetailedUsesValidProfileRule(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><article><p>`+scopeLongText()+`</p></article></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	if err != nil || len(roots) != 1 || roots[0].Data != "article" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if decision.Strategy != "profile" || decision.Rule.Kind != "article" {
+		t.Fatalf("decision=%+v", decision)
+	}
+}
+
+func TestFindContentRootsDetailedFallsBackFromStaleProfileRule(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><main><p>`+scopeLongText()+`</p></main></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	if err != nil || len(roots) != 1 || roots[0].Data != "main" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if decision.Strategy != "semantic" || decision.Rule.Kind != "main" {
+		t.Fatalf("decision=%+v", decision)
+	}
+}
+
+func TestFindContentRootsDetailedExplainsAmbiguousCandidates(t *testing.T) {
+	text := scopeLongText() + scopeLongText()
+	doc := parseScopeHTML(t, `<body><section id="one"><p>`+text+`</p></section><section id="two"><p>`+text+`</p></section></body>`)
+	_, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain})
+	if !errors.Is(err, ErrContentScope) || len(decision.Candidates) < 2 {
+		t.Fatalf("decision=%+v err=%v", decision, err)
+	}
+	for _, candidate := range decision.Candidates {
+		if candidate.Accepted || candidate.Reason == "" {
+			t.Fatalf("candidate=%+v", candidate)
+		}
+	}
+}
+
+func TestFindContentRootsDetailedExplainsTexinfoBodyFallback(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><h2>Chapter</h2><p>`+scopeLongText()+`</p><p>`+scopeLongText()+`</p></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain})
+	if err != nil || len(roots) != 1 || roots[0].Data != "body" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if decision.Strategy != "body" || decision.Rule.Kind != "body" {
+		t.Fatalf("decision=%+v", decision)
+	}
+}
+
 func parseScopeHTML(t *testing.T, source string) *html.Node {
 	t.Helper()
 	doc, err := html.Parse(strings.NewReader(source))

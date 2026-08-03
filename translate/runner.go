@@ -31,8 +31,9 @@ type Event struct {
 
 // Result identifies the translated mirror and its final run report.
 type Result struct {
-	OutDir string
-	Report Report
+	OutDir         string
+	Report         Report
+	ScopeDecisions []ScopeDecision
 }
 
 // EmitFunc receives serialized progress events from a run.
@@ -51,14 +52,15 @@ type pageOutcome struct {
 }
 
 type runCoordinator struct {
-	cfg         Config
-	provider    Provider
-	glossary    Glossary
-	fingerprint string
-	cache       *Cache
-	stateRoot   string
-	state       RunState
-	stateMu     sync.Mutex
+	cfg            Config
+	provider       Provider
+	glossary       Glossary
+	fingerprint    string
+	cache          *Cache
+	stateRoot      string
+	state          RunState
+	stateMu        sync.Mutex
+	scopeDecisions []ScopeDecision
 }
 
 type keyedSegment struct {
@@ -102,13 +104,17 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 		Fingerprint:    fingerprint,
 	}
 	snapshotExists := false
+	reconfigure := false
 	if _, statErr := os.Lstat(cfg.OutDir); statErr == nil {
 		stored, exists, loadErr := LoadConfigSnapshot(cfg.OutDir)
 		if loadErr != nil {
 			return result, loadErr
 		}
 		if exists && !stored.CompatibleWith(snapshot) {
-			return result, fmt.Errorf("translation output uses incompatible settings")
+			if !cfg.AllowReconfigure {
+				return result, fmt.Errorf("translation output uses incompatible settings")
+			}
+			reconfigure = true
 		}
 		snapshotExists = exists
 	} else if !os.IsNotExist(statErr) {
@@ -122,7 +128,7 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 	if err := copyMirror(cfg, preserve); err != nil {
 		return result, err
 	}
-	if !snapshotExists {
+	if !snapshotExists || reconfigure {
 		if err := SaveConfigSnapshot(cfg.OutDir, snapshot); err != nil {
 			return result, err
 		}
@@ -130,6 +136,18 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 	state, err := LoadRunState(cfg.OutDir)
 	if err != nil {
 		return result, err
+	}
+	if reconfigure {
+		for rel, page := range state.Pages {
+			page.ConfigFingerprint = fingerprint
+			page.OutputHash = ""
+			page.Failure = ""
+			page.Status = StatusPending
+			state.Pages[rel] = page
+		}
+		if err := SaveRunState(cfg.OutDir, state); err != nil {
+			return result, err
+		}
 	}
 	coordinator := &runCoordinator{
 		cfg: cfg, provider: provider, glossary: glossary, fingerprint: fingerprint,
@@ -226,6 +244,10 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 	report.Failed = sortedPaths(report.Failed)
 	sort.Slice(report.Failures, func(i, j int) bool { return report.Failures[i].RelPath < report.Failures[j].RelPath })
 	result.Report = report
+	coordinator.stateMu.Lock()
+	result.ScopeDecisions = append([]ScopeDecision(nil), coordinator.scopeDecisions...)
+	coordinator.stateMu.Unlock()
+	sort.Slice(result.ScopeDecisions, func(i, j int) bool { return result.ScopeDecisions[i].RelPath < result.ScopeDecisions[j].RelPath })
 	if err := SaveReport(cfg.OutDir, report); err != nil && fatalErr == nil {
 		fatalErr = err
 	}
@@ -259,7 +281,9 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 	if err != nil {
 		return runner.failPage(page, contentFailure(err), outcome)
 	}
-	roots, err := FindContentRoots(document, runner.cfg)
+	roots, decision, err := FindContentRootsDetailed(document, runner.cfg)
+	decision.RelPath = page.RelPath
+	runner.recordScopeDecision(decision)
 	if err != nil {
 		return runner.failPage(page, contentFailure(err), outcome)
 	}
@@ -346,6 +370,12 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 	}
 	outcome.succeeded = true
 	return outcome
+}
+
+func (runner *runCoordinator) recordScopeDecision(decision ScopeDecision) {
+	runner.stateMu.Lock()
+	defer runner.stateMu.Unlock()
+	runner.scopeDecisions = append(runner.scopeDecisions, decision)
 }
 
 func (runner *runCoordinator) preparePage(page Page) (PageStatus, bool, error) {

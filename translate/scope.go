@@ -98,18 +98,49 @@ func isCSSSpace(value byte) bool {
 	return value == ' ' || value == '\t' || value == '\r' || value == '\n' || value == '\f'
 }
 
-// FindContentRoots chooses explicit, semantic, or conservatively scored roots.
+// ContentRule identifies a stable, semantic way to select page content.
+type ContentRule struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value,omitempty"`
+}
+
+// CandidateDecision captures only aggregate evidence for one scope candidate.
+type CandidateDecision struct {
+	Rule         ContentRule `json:"rule"`
+	Accepted     bool        `json:"accepted"`
+	Reason       string      `json:"reason"`
+	VisibleChars int         `json:"visible_chars"`
+	LinkChars    int         `json:"link_chars"`
+}
+
+// ScopeDecision explains the conservative selection made for one page.
+type ScopeDecision struct {
+	RelPath    string              `json:"rel_path,omitempty"`
+	Strategy   string              `json:"strategy"`
+	Rule       ContentRule         `json:"rule"`
+	Candidates []CandidateDecision `json:"candidates,omitempty"`
+}
+
+// FindContentRoots preserves the original content-scope API.
 func FindContentRoots(doc *html.Node, cfg Config) ([]*html.Node, error) {
+	roots, _, err := FindContentRootsDetailed(doc, cfg)
+	return roots, err
+}
+
+// FindContentRootsDetailed chooses a root and records non-content text only as
+// aggregate character counts, never as page text.
+func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDecision, error) {
+	decision := ScopeDecision{}
 	if doc == nil {
-		return nil, ErrContentScope
+		return nil, decision, ErrContentScope
 	}
 	if strings.TrimSpace(cfg.Selector) != "" {
 		if err := ValidateSelector(cfg.Selector); err != nil {
-			return nil, err
+			return nil, decision, err
 		}
 		selector, err := cascadia.Parse(strings.TrimSpace(cfg.Selector))
 		if err != nil {
-			return nil, fmt.Errorf("content selector is invalid")
+			return nil, decision, fmt.Errorf("content selector is invalid")
 		}
 		matches := cascadia.QueryAll(doc, selector)
 		visible := matches[:0]
@@ -119,31 +150,71 @@ func FindContentRoots(doc *html.Node, cfg Config) ([]*html.Node, error) {
 			}
 		}
 		if len(visible) == 0 {
-			return nil, ErrContentScope
+			return nil, ScopeDecision{Strategy: "selector", Rule: ContentRule{Kind: "selector", Value: strings.TrimSpace(cfg.Selector)}}, ErrContentScope
 		}
-		return visible, nil
+		return visible, ScopeDecision{Strategy: "selector", Rule: ContentRule{Kind: "selector", Value: strings.TrimSpace(cfg.Selector)}}, nil
 	}
 	if cfg.Scope == ScopeAll {
 		if body := firstVisibleElement(doc, func(node *html.Node) bool { return node.Data == "body" }); body != nil {
-			return []*html.Node{body}, nil
+			return []*html.Node{body}, ScopeDecision{Strategy: "scope_all", Rule: ContentRule{Kind: "body"}}, nil
 		}
-		return nil, ErrContentScope
+		return nil, decision, ErrContentScope
 	}
 	if cfg.Scope != ScopeMain {
-		return nil, ErrContentScope
+		return nil, decision, ErrContentScope
 	}
-
-	for _, predicate := range []func(*html.Node) bool{
-		func(node *html.Node) bool { return node.Data == "main" },
-		func(node *html.Node) bool { return node.Data == "article" },
-		func(node *html.Node) bool { return strings.EqualFold(attrValue(node, "role"), "main") },
-	} {
-		matches := visibleElements(doc, predicate)
+	if ruleSupported(cfg.ProfileRule) {
+		matches := visibleElements(doc, rulePredicate(cfg.ProfileRule))
 		if len(matches) == 1 {
-			return matches, nil
+			visible, links, _, _ := contentStats(matches[0])
+			return matches, ScopeDecision{Strategy: "profile", Rule: cfg.ProfileRule, Candidates: []CandidateDecision{{Rule: cfg.ProfileRule, Accepted: true, Reason: "unique visible profile match", VisibleChars: visible, LinkChars: links}}}, nil
 		}
 	}
-	return heuristicContentRoot(doc)
+	semanticCandidates := make([]CandidateDecision, 0, 3)
+	for _, rule := range []ContentRule{{Kind: "main"}, {Kind: "article"}, {Kind: "role-main"}} {
+		matches := visibleElements(doc, rulePredicate(rule))
+		if len(matches) == 1 {
+			visible, links, _, _ := contentStats(matches[0])
+			semanticCandidates = append(semanticCandidates, CandidateDecision{Rule: rule, Accepted: true, Reason: "unique visible semantic match", VisibleChars: visible, LinkChars: links})
+			return matches, ScopeDecision{Strategy: "semantic", Rule: rule, Candidates: semanticCandidates}, nil
+		}
+		if len(matches) > 1 {
+			for _, match := range matches {
+				visible, links, _, _ := contentStats(match)
+				semanticCandidates = append(semanticCandidates, CandidateDecision{Rule: rule, Reason: "ambiguous semantic matches", VisibleChars: visible, LinkChars: links})
+			}
+		}
+	}
+	roots, heuristicDecision, err := heuristicContentRootDetailed(doc)
+	heuristicDecision.Candidates = append(semanticCandidates, heuristicDecision.Candidates...)
+	return roots, heuristicDecision, err
+}
+
+func ruleSupported(rule ContentRule) bool {
+	if strings.TrimSpace(rule.Value) != "" {
+		return false
+	}
+	switch rule.Kind {
+	case "main", "article", "role-main", "body":
+		return true
+	default:
+		return false
+	}
+}
+
+func rulePredicate(rule ContentRule) func(*html.Node) bool {
+	switch rule.Kind {
+	case "main":
+		return func(node *html.Node) bool { return node.Data == "main" }
+	case "article":
+		return func(node *html.Node) bool { return node.Data == "article" }
+	case "role-main":
+		return func(node *html.Node) bool { return strings.EqualFold(attrValue(node, "role"), "main") }
+	case "body":
+		return func(node *html.Node) bool { return node.Data == "body" }
+	default:
+		return func(*html.Node) bool { return false }
+	}
 }
 
 type scopeScore struct {
@@ -153,12 +224,21 @@ type scopeScore struct {
 }
 
 func heuristicContentRoot(doc *html.Node) ([]*html.Node, error) {
+	roots, _, err := heuristicContentRootDetailed(doc)
+	return roots, err
+}
+
+func heuristicContentRootDetailed(doc *html.Node) ([]*html.Node, ScopeDecision, error) {
+	decision := ScopeDecision{Strategy: "heuristic", Rule: ContentRule{Kind: "heuristic"}}
 	candidates := visibleElements(doc, func(node *html.Node) bool {
 		return node.Data == "div" || node.Data == "section" || node.Data == "td"
 	})
 	scores := make([]scopeScore, 0, len(candidates))
+	byNode := make(map[*html.Node]int, len(candidates))
 	for _, candidate := range candidates {
 		visibleChars, linkChars, paragraphs, headings := contentStats(candidate)
+		decision.Candidates = append(decision.Candidates, CandidateDecision{Rule: ContentRule{Kind: "heuristic"}, Reason: "too little visible content", VisibleChars: visibleChars, LinkChars: linkChars})
+		byNode[candidate] = len(decision.Candidates) - 1
 		if visibleChars < 80 {
 			continue
 		}
@@ -168,30 +248,51 @@ func heuristicContentRoot(doc *html.Node) ([]*html.Node, error) {
 			score:        visibleChars - 2*linkChars + 40*paragraphs + 20*headings,
 		})
 	}
-	scores = removeRedundantAncestors(scores)
+	filtered := removeRedundantAncestors(scores)
+	kept := make(map[*html.Node]bool, len(filtered))
+	for _, score := range filtered {
+		kept[score.node] = true
+	}
+	for _, score := range scores {
+		if !kept[score.node] {
+			decision.Candidates[byNode[score.node]].Reason = "redundant ancestor"
+		}
+	}
+	scores = filtered
 	if len(scores) == 0 {
 		body := firstVisibleElement(doc, func(node *html.Node) bool { return node.Data == "body" })
 		if body == nil {
-			return nil, ErrContentScope
+			return nil, decision, ErrContentScope
 		}
 		visibleChars, linkChars, paragraphs, headings := contentStats(body)
 		if visibleChars < 80 || paragraphs < 2 || headings < 1 || visibleChars-2*linkChars <= 0 {
-			return nil, ErrContentScope
+			return nil, decision, ErrContentScope
 		}
-		return []*html.Node{body}, nil
+		return []*html.Node{body}, ScopeDecision{Strategy: "body", Rule: ContentRule{Kind: "body"}, Candidates: decision.Candidates}, nil
 	}
 	sort.SliceStable(scores, func(i, j int) bool { return scores[i].score > scores[j].score })
 	winner := scores[0]
 	if winner.score <= 0 {
-		return nil, ErrContentScope
+		for _, score := range scores {
+			decision.Candidates[byNode[score.node]].Reason = "non-positive content score"
+		}
+		return nil, decision, ErrContentScope
 	}
 	if len(scores) > 1 {
 		runnerUp := scores[1]
 		if runnerUp.score > 0 && winner.score*100 < runnerUp.score*120 {
-			return nil, ErrContentScope
+			for _, score := range scores {
+				decision.Candidates[byNode[score.node]].Reason = "ambiguous heuristic score"
+			}
+			return nil, decision, ErrContentScope
 		}
 	}
-	return []*html.Node{winner.node}, nil
+	decision.Candidates[byNode[winner.node]].Accepted = true
+	decision.Candidates[byNode[winner.node]].Reason = "highest conservative content score"
+	for _, score := range scores[1:] {
+		decision.Candidates[byNode[score.node]].Reason = "lower content score"
+	}
+	return []*html.Node{winner.node}, decision, nil
 }
 
 func removeRedundantAncestors(scores []scopeScore) []scopeScore {

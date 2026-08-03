@@ -91,16 +91,18 @@ type ConfigSnapshot struct {
 // ConfigFingerprint returns a stable digest of settings that affect translated text.
 func ConfigFingerprint(cfg Config, glossary Glossary) string {
 	semantic := struct {
-		TargetLanguage string `json:"target_language"`
-		Model          string `json:"model"`
-		Scope          Scope  `json:"scope"`
-		Selector       string `json:"selector"`
-		GlossaryDigest string `json:"glossary_digest"`
+		TargetLanguage string      `json:"target_language"`
+		Model          string      `json:"model"`
+		Scope          Scope       `json:"scope"`
+		Selector       string      `json:"selector"`
+		ProfileRule    ContentRule `json:"profile_rule"`
+		GlossaryDigest string      `json:"glossary_digest"`
 	}{
 		TargetLanguage: strings.TrimSpace(cfg.TargetLanguage),
 		Model:          strings.TrimSpace(cfg.Model),
 		Scope:          cfg.Scope,
 		Selector:       strings.TrimSpace(cfg.Selector),
+		ProfileRule:    cfg.ProfileRule,
 		GlossaryDigest: glossary.Digest,
 	}
 	encoded, _ := json.Marshal(semantic)

@@ -85,6 +85,15 @@ func TestConfigSnapshotMissingRoundTripAndCompatibility(t *testing.T) {
 	}
 }
 
+func TestConfigFingerprintChangesForProfileRule(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	withoutProfile := ConfigFingerprint(cfg, Glossary{})
+	cfg.ProfileRule = ContentRule{Kind: "main"}
+	if got := ConfigFingerprint(cfg, Glossary{}); got == withoutProfile {
+		t.Fatal("profile rule did not change fingerprint")
+	}
+}
+
 func TestConfigSnapshotRejectsUnknownAndOversizedJSON(t *testing.T) {
 	root := t.TempDir()
 	path := metadataPath(root, "config.json")
