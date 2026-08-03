@@ -419,9 +419,21 @@ func (c *Cloner) capturePage(ctx context.Context, rawURL string) (browser.Render
 	}
 	result, validateErr := c.validateCapturedPage(res)
 	if validateErr != nil {
-		return browser.RenderResult{}, &captureError{stage: diagnostics.StageDownload, err: validateErr}
+		return browser.RenderResult{}, &captureError{stage: rendererValidationFailureStage(validateErr), err: validateErr}
 	}
 	return result, nil
+}
+
+func rendererValidationFailureStage(err error) diagnostics.Stage {
+	var redirected *redirectOutOfScopeError
+	if !errors.As(err, &redirected) {
+		return diagnostics.StageRender
+	}
+	final, parseErr := url.Parse(redirected.URL)
+	if parseErr != nil || final.Scheme == "" || final.Host == "" {
+		return diagnostics.StageRender
+	}
+	return diagnostics.StageDownload
 }
 
 // captureError preserves the failure provenance across the capture boundary.

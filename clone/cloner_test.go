@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -198,6 +199,139 @@ func TestHTTPFailuresUseDownloadStage(t *testing.T) {
 		t.Fatalf("failure=%+v", result.Failures[0].Detail)
 	}
 }
+
+func TestCaptureProvenanceDistinguishesProbeAndRendererFailures(t *testing.T) {
+	staticHTML := `<html><body><main><p>` + strings.Repeat("useful static prose ", 8) + `</p></main></body></html>`
+	assertFailure := func(t *testing.T, result Result, wantStage diagnostics.Stage, wantURL, privateRoot string) {
+		t.Helper()
+		if len(result.Failures) != 1 {
+			t.Fatalf("failures=%+v", result.Failures)
+		}
+		failure := result.Failures[0]
+		if failure.Detail.Stage != wantStage || failure.URL != wantURL || failure.Detail.URL != wantURL {
+			t.Fatalf("failure=%+v want stage=%q url=%q", failure, wantStage, wantURL)
+		}
+		if strings.Contains(fmt.Sprintf("%+v", failure), privateRoot) {
+			t.Fatalf("failure leaked private output path: %+v", failure)
+		}
+	}
+	run := func(t *testing.T, rawURL string, cfg Config) (Result, string) {
+		t.Helper()
+		cfg.OutDir = t.TempDir()
+		cfg.RespectRobots, cfg.FollowSitemap, cfg.Persist = false, false, false
+		cfg.Workers, cfg.AssetWorkers = 1, 1
+		seed, err := urlx.ParseSeed(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := New(seed, cfg, nil).Run(context.Background())
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		return result, cfg.OutDir
+	}
+
+	t.Run("transport", func(t *testing.T) {
+		rawURL := "https://example.test/transport"
+		cfg := DefaultConfig()
+		cfg.PageMode = PageModeAuto
+		cfg.HTTPClient = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial failed")
+		})}
+		result, outDir := run(t, rawURL, cfg)
+		assertFailure(t, result, diagnostics.StageDownload, rawURL, outDir)
+	})
+
+	t.Run("status", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "denied", http.StatusUnauthorized)
+		}))
+		defer server.Close()
+		cfg := DefaultConfig()
+		cfg.PageMode, cfg.HTTPClient = PageModeAuto, server.Client()
+		result, outDir := run(t, server.URL, cfg)
+		assertFailure(t, result, diagnostics.StageDownload, server.URL+"/", outDir)
+		if result.Failures[0].Detail.HTTPStatus != http.StatusUnauthorized {
+			t.Fatalf("status=%d", result.Failures[0].Detail.HTTPStatus)
+		}
+	})
+
+	t.Run("HTTP out-of-scope redirect", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			http.Redirect(w, request, "https://outside.example.test/", http.StatusFound)
+		}))
+		defer server.Close()
+		cfg := DefaultConfig()
+		cfg.PageMode, cfg.HTTPClient = PageModeAuto, server.Client()
+		result, outDir := run(t, server.URL, cfg)
+		assertFailure(t, result, diagnostics.StageDownload, server.URL+"/", outDir)
+	})
+
+	t.Run("HTTP invalid redirect", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://[::1")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer server.Close()
+		cfg := DefaultConfig()
+		cfg.PageMode, cfg.HTTPClient = PageModeAuto, server.Client()
+		result, outDir := run(t, server.URL, cfg)
+		assertFailure(t, result, diagnostics.StageDownload, server.URL+"/", outDir)
+	})
+
+	t.Run("invalid HTTP final URL", func(t *testing.T) {
+		rawURL := "https://example.test/invalid-http-final"
+		cfg := DefaultConfig()
+		cfg.PageMode = PageModeAuto
+		cfg.HTTPClient = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/html"}}, Body: io.NopCloser(strings.NewReader(staticHTML)), Request: &http.Request{URL: &url.URL{}}}, nil
+		})}
+		result, outDir := run(t, rawURL, cfg)
+		assertFailure(t, result, diagnostics.StageDownload, rawURL, outDir)
+	})
+
+	t.Run("renderer call", func(t *testing.T) {
+		rawURL := "https://example.test/render-error"
+		cfg := DefaultConfig()
+		cfg.PageMode = PageModeBrowser
+		cfg.Renderer = &captureTestRenderer{err: errors.New("renderer call failed")}
+		result, outDir := run(t, rawURL, cfg)
+		assertFailure(t, result, diagnostics.StageRender, rawURL, outDir)
+	})
+
+	t.Run("renderer invalid final URL", func(t *testing.T) {
+		rawURL := "https://example.test/render-invalid-final"
+		cfg := DefaultConfig()
+		cfg.PageMode = PageModeBrowser
+		cfg.Renderer = &captureTestRenderer{result: browser.RenderResult{HTML: staticHTML, FinalURL: "://invalid"}}
+		result, outDir := run(t, rawURL, cfg)
+		assertFailure(t, result, diagnostics.StageRender, rawURL, outDir)
+	})
+
+	t.Run("renderer out-of-scope redirect", func(t *testing.T) {
+		rawURL := "https://example.test/render-out-of-scope"
+		cfg := DefaultConfig()
+		cfg.PageMode = PageModeBrowser
+		cfg.Renderer = &captureTestRenderer{result: browser.RenderResult{HTML: staticHTML, FinalURL: "https://outside.example.test/redirected"}}
+		result, outDir := run(t, rawURL, cfg)
+		assertFailure(t, result, diagnostics.StageDownload, rawURL, outDir)
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
+
+type captureTestRenderer struct {
+	result browser.RenderResult
+	err    error
+}
+
+func (r *captureTestRenderer) Render(_ context.Context, _ string) (browser.RenderResult, error) {
+	return r.result, r.err
+}
+
+func (r *captureTestRenderer) Close() error { return nil }
 
 func TestCloneAutoFallsBackOnlyForDynamicPages(t *testing.T) {
 	static := `<html><body><h1>Static page</h1><p>` + strings.Repeat("useful text ", 20) + `</p><a href="/shell">shell</a></body></html>`

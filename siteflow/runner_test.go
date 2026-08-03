@@ -305,6 +305,40 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	}
 }
 
+func TestRunRetriesRetryableCloneFailureWithFreshOwnedRenderers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><div id="app"></div><script src="app.js"></script></body></html>`))
+	}))
+	defer server.Close()
+
+	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "retry"))
+	cfg.HTTPClient = server.Client()
+	cfg.CaptureIdentity = "factory-retry-v1"
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
+	first := &workflowRetryRenderer{err: errors.New("launch chrome failed temporarily")}
+	second := &workflowRetryRenderer{html: `<html><body><main><h1>Recovered</h1><p>This recovered browser page contains enough useful text to translate after the coordinator retries capture.</p></main></body></html>`}
+	var made int
+	cfg.RendererFactory = func() clone.PageRenderer {
+		made++
+		if made == 1 {
+			return first
+		}
+		return second
+	}
+
+	summary, err := Run(context.Background(), cfg, workflowPassthroughProvider{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Clone.Failed != 0 || summary.Clone.Pages != 1 {
+		t.Fatalf("summary clone=%+v, want successful retry", summary.Clone)
+	}
+	if made != 2 || first.closes != 1 || second.closes != 1 || first.calls != 1 || second.calls != 1 {
+		t.Fatalf("factory retry renderers made=%d first=%+v second=%+v", made, first, second)
+	}
+}
+
 func hasEventStatus(events []Event, want string) bool {
 	for _, event := range events {
 		if event.Status == want {
@@ -834,6 +868,36 @@ func (r *workflowRenderer) Render(_ context.Context, rawURL string) (browser.Ren
 	return browser.RenderResult{HTML: r.html, FinalURL: rawURL}, nil
 }
 func (r *workflowRenderer) Close() error { return nil }
+
+type workflowRetryRenderer struct {
+	html   string
+	err    error
+	calls  int
+	closes int
+}
+
+func (r *workflowRetryRenderer) Render(_ context.Context, rawURL string) (browser.RenderResult, error) {
+	r.calls++
+	if r.err != nil {
+		return browser.RenderResult{}, r.err
+	}
+	return browser.RenderResult{HTML: r.html, FinalURL: rawURL}, nil
+}
+
+func (r *workflowRetryRenderer) Close() error {
+	r.closes++
+	return nil
+}
+
+type workflowPassthroughProvider struct{}
+
+func (workflowPassthroughProvider) Translate(_ context.Context, segments []translate.Segment, _ string, _ translate.Glossary) (translate.BatchResult, error) {
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = "中文 " + segment.Text
+	}
+	return translate.BatchResult{Translations: translations, APIRequests: 1}, nil
+}
 
 type workflowProvider struct {
 	mu    sync.Mutex
