@@ -166,6 +166,79 @@ func TestRunAllowReconfigureReprocessesPages(t *testing.T) {
 	}
 }
 
+func TestRunAllowReconfigureRetainsPrivateCacheAndGeneratedOutputs(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeRunnerFixture(t, source)
+	cfg := runnerConfig(source, out)
+	if _, err := Run(context.Background(), cfg, &fakeProvider{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	privatePath := filepath.Join(out, cfg.Reserved, "translate", "private-output.txt")
+	if err := os.WriteFile(privatePath, []byte("private generated output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cacheRoot := filepath.Join(out, cfg.Reserved, "translate", "cache")
+	cacheFiles, err := filepath.Glob(filepath.Join(cacheRoot, "*", "*.json"))
+	if err != nil || len(cacheFiles) == 0 {
+		t.Fatalf("cache files=%v err=%v", cacheFiles, err)
+	}
+	cfg.Model = "different-model"
+	cfg.AllowReconfigure = true
+	if _, err := Run(context.Background(), cfg, &fakeProvider{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(privatePath); err != nil {
+		t.Fatalf("private generated output was removed: %v", err)
+	}
+	for _, path := range cacheFiles {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("retained cache entry %q was removed: %v", path, err)
+		}
+	}
+}
+
+func TestRunResumesLegacySnapshotWhenProfileRuleIsZero(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeRunnerFixture(t, source)
+	cfg := runnerConfig(source, out)
+	if _, err := Run(context.Background(), cfg, &fakeProvider{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	glossary, err := LoadGlossary(cfg.GlossaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := legacyConfigFingerprint(cfg, glossary)
+	snapshot, exists, err := LoadConfigSnapshot(out)
+	if err != nil || !exists {
+		t.Fatalf("snapshot=%+v exists=%v err=%v", snapshot, exists, err)
+	}
+	snapshot.Fingerprint = legacy
+	if err := SaveConfigSnapshot(out, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadRunState(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rel, page := range state.Pages {
+		page.ConfigFingerprint = legacy
+		state.Pages[rel] = page
+	}
+	if err := SaveRunState(out, state); err != nil {
+		t.Fatal(err)
+	}
+	provider := &fakeProvider{}
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil || provider.callCount() != 0 || len(result.Report.Succeeded) != 2 {
+		t.Fatalf("result=%+v calls=%d err=%v", result.Report, provider.callCount(), err)
+	}
+}
+
 func TestRunReturnsSortedScopeDecisions(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
@@ -180,6 +253,22 @@ func TestRunReturnsSortedScopeDecisions(t *testing.T) {
 	}
 	if len(result.ScopeDecisions) != 2 || result.ScopeDecisions[0].RelPath != "a.html" || result.ScopeDecisions[1].RelPath != "z.html" {
 		t.Fatalf("decisions=%+v", result.ScopeDecisions)
+	}
+}
+
+func TestRunScopeDecisionsDescribeOnlyPagesProcessedThisRun(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeRunnerFixture(t, source)
+	cfg := runnerConfig(source, out)
+	first, err := Run(context.Background(), cfg, &fakeProvider{}, nil)
+	if err != nil || len(first.ScopeDecisions) != 2 {
+		t.Fatalf("first=%+v err=%v", first.ScopeDecisions, err)
+	}
+	second, err := Run(context.Background(), cfg, &fakeProvider{}, nil)
+	if err != nil || len(second.ScopeDecisions) != 0 || len(second.Report.Succeeded) != 2 {
+		t.Fatalf("second decisions=%+v report=%+v err=%v", second.ScopeDecisions, second.Report, err)
 	}
 }
 

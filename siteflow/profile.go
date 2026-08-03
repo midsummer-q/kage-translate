@@ -45,7 +45,7 @@ func LoadProfile(path string) (Profile, bool, error) {
 		return Profile{}, false, fmt.Errorf("site profile is unsafe")
 	}
 	if info.Size() > maxProfileBytes {
-		return Profile{}, false, fmt.Errorf("site profile exceeds the size limit")
+		return Profile{}, false, nil
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -56,11 +56,11 @@ func LoadProfile(path string) (Profile, bool, error) {
 	decoder := json.NewDecoder(io.LimitReader(file, maxProfileBytes+1))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&profile); err != nil {
-		return Profile{}, false, fmt.Errorf("site profile is corrupt")
+		return Profile{}, false, nil
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return Profile{}, false, fmt.Errorf("site profile is corrupt")
+		return Profile{}, false, nil
 	}
 	if err := validateProfile(profile); err != nil {
 		return Profile{}, false, nil

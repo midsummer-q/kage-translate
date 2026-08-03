@@ -1,7 +1,9 @@
 package translate
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -92,6 +94,33 @@ func TestConfigFingerprintChangesForProfileRule(t *testing.T) {
 	if got := ConfigFingerprint(cfg, Glossary{}); got == withoutProfile {
 		t.Fatal("profile rule did not change fingerprint")
 	}
+}
+
+func TestConfigFingerprintWithoutProfilePreservesLegacySchemaOneDigest(t *testing.T) {
+	cfg := DefaultConfig("mirror")
+	cfg.Selector = "main .content"
+	glossary := Glossary{Digest: strings.Repeat("a", 64)}
+	if got, want := ConfigFingerprint(cfg, glossary), expectedLegacyConfigFingerprint(cfg, glossary); got != want {
+		t.Fatalf("zero-profile fingerprint=%q, want legacy digest %q", got, want)
+	}
+}
+
+func expectedLegacyConfigFingerprint(cfg Config, glossary Glossary) string {
+	semantic := struct {
+		TargetLanguage string `json:"target_language"`
+		Model          string `json:"model"`
+		Scope          Scope  `json:"scope"`
+		Selector       string `json:"selector"`
+		GlossaryDigest string `json:"glossary_digest"`
+	}{
+		TargetLanguage: strings.TrimSpace(cfg.TargetLanguage),
+		Model:          strings.TrimSpace(cfg.Model),
+		Scope:          cfg.Scope,
+		Selector:       strings.TrimSpace(cfg.Selector),
+		GlossaryDigest: glossary.Digest,
+	}
+	encoded, _ := json.Marshal(semantic)
+	return fmt.Sprintf("%x", sha256.Sum256(encoded))
 }
 
 func TestConfigSnapshotRejectsUnknownAndOversizedJSON(t *testing.T) {

@@ -30,6 +30,8 @@ type Event struct {
 }
 
 // Result identifies the translated mirror and its final run report.
+// ScopeDecisions contains only pages whose content scope was evaluated during
+// this invocation; already-current pages retain their state without reparsing.
 type Result struct {
 	OutDir         string
 	Report         Report

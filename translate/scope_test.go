@@ -2,6 +2,7 @@ package translate
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -218,6 +219,42 @@ func TestFindContentRootsDetailedFallsBackFromStaleProfileRule(t *testing.T) {
 	}
 	if decision.Strategy != "semantic" || decision.Rule.Kind != "main" {
 		t.Fatalf("decision=%+v", decision)
+	}
+	if len(decision.Candidates) == 0 || decision.Candidates[0].Rule.Kind != "article" || decision.Candidates[0].Reason != "profile rule has no visible match" || decision.Candidates[0].VisibleChars != 0 || decision.Candidates[0].LinkChars != 0 {
+		t.Fatalf("missing stale-profile rejection: %+v", decision.Candidates)
+	}
+}
+
+func TestFindContentRootsDetailedRecordsAmbiguousProfileCandidates(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><main><p>`+scopeLongText()+`</p></main><article><p>`+scopeLongText()+`</p></article><article><p>`+scopeLongText()+`</p></article></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	if err != nil || len(roots) != 1 || roots[0].Data != "main" || decision.Strategy != "semantic" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if len(decision.Candidates) < 2 {
+		t.Fatalf("candidates=%+v", decision.Candidates)
+	}
+	for _, candidate := range decision.Candidates[:2] {
+		if candidate.Rule.Kind != "article" || candidate.Accepted || candidate.Reason != "profile rule has multiple visible matches" || candidate.VisibleChars == 0 {
+			t.Fatalf("candidate=%+v", candidate)
+		}
+	}
+}
+
+func TestFindContentRootsDetailedSelectorPrecedesProfile(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><main><p>`+scopeLongText()+`</p></main><div id="content"><p>`+scopeLongText()+`</p></div></body>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, Selector: "#content", ProfileRule: ContentRule{Kind: "main"}})
+	if err != nil || len(roots) != 1 || attrValue(roots[0], "id") != "content" || decision.Strategy != "selector" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+}
+
+func TestFindContentRootsDetailedCandidateOrderIsDeterministic(t *testing.T) {
+	doc := parseScopeHTML(t, `<body><article><p>`+scopeLongText()+`</p></article><article><p>`+scopeLongText()+`</p></article><section><p>`+scopeLongText()+scopeLongText()+`</p></section></body>`)
+	_, first, firstErr := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	_, second, secondErr := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	if firstErr != nil || secondErr != nil || !reflect.DeepEqual(first.Candidates, second.Candidates) {
+		t.Fatalf("first=%+v firstErr=%v second=%+v secondErr=%v", first, firstErr, second, secondErr)
 	}
 }
 

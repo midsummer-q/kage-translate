@@ -163,14 +163,26 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 	if cfg.Scope != ScopeMain {
 		return nil, decision, ErrContentScope
 	}
-	if ruleSupported(cfg.ProfileRule) {
+	profileCandidates := make([]CandidateDecision, 0, 2)
+	if cfg.ProfileRule != (ContentRule{}) && !ruleSupported(cfg.ProfileRule) {
+		profileCandidates = append(profileCandidates, CandidateDecision{Rule: ContentRule{Kind: "invalid-profile-rule"}, Reason: "profile rule is unsupported"})
+	} else if ruleSupported(cfg.ProfileRule) {
 		matches := visibleElements(doc, rulePredicate(cfg.ProfileRule))
 		if len(matches) == 1 {
 			visible, links, _, _ := contentStats(matches[0])
 			return matches, ScopeDecision{Strategy: "profile", Rule: cfg.ProfileRule, Candidates: []CandidateDecision{{Rule: cfg.ProfileRule, Accepted: true, Reason: "unique visible profile match", VisibleChars: visible, LinkChars: links}}}, nil
 		}
+		if len(matches) == 0 {
+			profileCandidates = append(profileCandidates, CandidateDecision{Rule: cfg.ProfileRule, Reason: "profile rule has no visible match"})
+		} else {
+			for _, match := range matches {
+				visible, links, _, _ := contentStats(match)
+				profileCandidates = append(profileCandidates, CandidateDecision{Rule: cfg.ProfileRule, Reason: "profile rule has multiple visible matches", VisibleChars: visible, LinkChars: links})
+			}
+		}
 	}
-	semanticCandidates := make([]CandidateDecision, 0, 3)
+	semanticCandidates := make([]CandidateDecision, 0, len(profileCandidates)+3)
+	semanticCandidates = append(semanticCandidates, profileCandidates...)
 	for _, rule := range []ContentRule{{Kind: "main"}, {Kind: "article"}, {Kind: "role-main"}} {
 		matches := visibleElements(doc, rulePredicate(rule))
 		if len(matches) == 1 {
