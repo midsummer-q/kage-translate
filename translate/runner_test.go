@@ -194,6 +194,42 @@ func TestRunBoundsPageWorkerConcurrency(t *testing.T) {
 	}
 }
 
+func TestRunReusesFirstConcurrentTranslationForSharedSource(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	page := `<!doctype html><html><body><main><p>Shared prose.</p></main></body></html>`
+	writeTestFile(t, filepath.Join(source, "a.html"), page)
+	writeTestFile(t, filepath.Join(source, "b.html"), page)
+
+	provider := newDivergentConcurrentProvider()
+	cfg := DefaultConfig(source)
+	cfg.OutDir = out
+	cfg.Workers = 2
+	cfg.BatchSize = 1
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Succeeded) != 2 || len(result.Report.Failed) != 0 {
+		t.Fatalf("unexpected result: %#v", result.Report)
+	}
+	left, err := os.ReadFile(filepath.Join(out, "a.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := os.ReadFile(filepath.Join(out, "b.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(left) != string(right) {
+		t.Fatalf("shared source produced inconsistent cached translations:\n%s\n%s", left, right)
+	}
+	if !strings.Contains(string(left), "共享译文一。") && !strings.Contains(string(left), "共享译文二。") {
+		t.Fatalf("shared source was not translated: %s", left)
+	}
+}
+
 func TestRunContinuesAfterPageLevelScopeFailure(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
@@ -298,6 +334,40 @@ type concurrencyProvider struct {
 	mu        sync.Mutex
 	active    int
 	maxActive int
+}
+
+type divergentConcurrentProvider struct {
+	mu    sync.Mutex
+	calls int
+	ready chan struct{}
+}
+
+func newDivergentConcurrentProvider() *divergentConcurrentProvider {
+	return &divergentConcurrentProvider{ready: make(chan struct{})}
+}
+
+func (provider *divergentConcurrentProvider) Translate(ctx context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.mu.Lock()
+	provider.calls++
+	call := provider.calls
+	if call == 2 {
+		close(provider.ready)
+	}
+	provider.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return BatchResult{}, ctx.Err()
+	case <-provider.ready:
+	}
+	translation := "共享译文一。"
+	if call == 2 {
+		translation = "共享译文二。"
+	}
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = strings.ReplaceAll(segment.Text, "Shared prose.", translation)
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
 }
 
 type markerRetryProvider struct {

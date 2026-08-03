@@ -325,11 +325,12 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 				invalidItems = append(invalidItems, item)
 				continue
 			}
-			if err := runner.cache.Put(item.key, translated); err != nil {
+			stored, err := runner.cache.PutIfAbsent(item.key, translated)
+			if err != nil {
 				outcome.fatal = err
 				return outcome
 			}
-			translations[item.segment.ID] = translated
+			translations[item.segment.ID] = stored
 		}
 		for _, item := range invalidItems {
 			if err := ctx.Err(); err != nil {
@@ -357,11 +358,12 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 				!validDocumentSegment(segmentDocument, item.segment.ID, translated) {
 				return runner.failPage(page, FailureResponseValidation, outcome)
 			}
-			if err := runner.cache.Put(item.key, translated); err != nil {
+			stored, err := runner.cache.PutIfAbsent(item.key, translated)
+			if err != nil {
 				outcome.fatal = err
 				return outcome
 			}
-			translations[item.segment.ID] = translated
+			translations[item.segment.ID] = stored
 		}
 	}
 	if err := segmentDocument.Apply(translations); err != nil {

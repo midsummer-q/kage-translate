@@ -98,63 +98,73 @@ func (cache *Cache) getUnlocked(key string) (string, bool, error) {
 
 // Put atomically stores one non-empty translation. Existing values are stable.
 func (cache *Cache) Put(key, translation string) error {
+	stored, err := cache.PutIfAbsent(key, translation)
+	if err != nil {
+		return err
+	}
+	if stored != translation {
+		return fmt.Errorf("translation cache key has a conflicting value")
+	}
+	return nil
+}
+
+// PutIfAbsent atomically stores a translation and returns the stable value for
+// the key. If another worker stored a value first, that existing value wins.
+func (cache *Cache) PutIfAbsent(key, translation string) (string, error) {
 	if cache == nil {
-		return fmt.Errorf("translation cache is unavailable")
+		return "", fmt.Errorf("translation cache is unavailable")
 	}
 	if !cacheKeyPattern.MatchString(key) {
-		return fmt.Errorf("translation cache key is invalid")
+		return "", fmt.Errorf("translation cache key is invalid")
 	}
 	if strings.TrimSpace(translation) == "" {
-		return fmt.Errorf("translation cache value is empty")
+		return "", fmt.Errorf("translation cache value is empty")
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if existing, ok, err := cache.getUnlocked(key); err != nil {
-		return err
+		return "", err
 	} else if ok {
-		if existing != translation {
-			return fmt.Errorf("translation cache key has a conflicting value")
-		}
-		return nil
+		return existing, nil
 	}
 
 	shard := filepath.Join(cache.root, key[:2])
 	if err := ensureCacheDirectory(cache.root); err != nil {
-		return err
+		return "", err
 	}
 	if err := ensureCacheDirectory(shard); err != nil {
-		return err
+		return "", err
 	}
 	encoded, err := json.Marshal(cacheEntry{SchemaVersion: 1, Key: key, Translation: translation})
 	if err != nil {
-		return fmt.Errorf("translation cache entry could not be encoded")
+		return "", fmt.Errorf("translation cache entry could not be encoded")
 	}
 	encoded = append(encoded, '\n')
 	temporary, err := os.CreateTemp(shard, ".cache-*.tmp")
 	if err != nil {
-		return fmt.Errorf("translation cache entry could not be staged")
+		return "", fmt.Errorf("translation cache entry could not be staged")
 	}
 	tempPath := temporary.Name()
 	defer func() { _ = os.Remove(tempPath) }()
 	if err := temporary.Chmod(0o600); err != nil {
 		_ = temporary.Close()
-		return fmt.Errorf("translation cache entry could not be staged")
+		return "", fmt.Errorf("translation cache entry could not be staged")
 	}
 	if _, err := io.Copy(temporary, bytes.NewReader(encoded)); err != nil {
 		_ = temporary.Close()
-		return fmt.Errorf("translation cache entry could not be staged")
+		return "", fmt.Errorf("translation cache entry could not be staged")
 	}
 	if err := temporary.Sync(); err != nil {
 		_ = temporary.Close()
-		return fmt.Errorf("translation cache entry could not be staged")
+		return "", fmt.Errorf("translation cache entry could not be staged")
 	}
 	if err := temporary.Close(); err != nil {
-		return fmt.Errorf("translation cache entry could not be staged")
+		return "", fmt.Errorf("translation cache entry could not be staged")
 	}
 	if err := os.Rename(tempPath, cache.entryPath(key)); err != nil {
-		return fmt.Errorf("translation cache entry could not be committed")
+		return "", fmt.Errorf("translation cache entry could not be committed")
 	}
-	return nil
+	return translation, nil
 }
 
 func (cache *Cache) entryPath(key string) string {
