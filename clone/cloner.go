@@ -12,9 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tamnd/kage/asset"
 	"github.com/tamnd/kage/browser"
+	"github.com/tamnd/kage/diagnostics"
 	"github.com/tamnd/kage/robots"
 	"github.com/tamnd/kage/sanitize"
 	"github.com/tamnd/kage/urlx"
@@ -33,7 +35,7 @@ type Cloner struct {
 	outRoot  string
 	statePth string
 
-	pool   *browser.Pool
+	pool   PageRenderer
 	dl     *asset.Downloader
 	httpC  *http.Client
 	robots *robots.Matcher
@@ -42,6 +44,7 @@ type Cloner struct {
 	logf   Logf
 
 	mu         sync.Mutex
+	rendererMu sync.Mutex
 	seenAssets map[string]bool
 	enqueued   int // pages offered to the queue
 
@@ -73,6 +76,10 @@ func New(seed *url.URL, cfg Config, logf Logf) *Cloner {
 	}
 	host := seed.Hostname()
 	outRoot := cfg.HostDir(host)
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: cfg.Timeout}
+	}
 	return &Cloner{
 		cfg:         cfg,
 		seed:        seed,
@@ -80,7 +87,8 @@ func New(seed *url.URL, cfg Config, logf Logf) *Cloner {
 		outRoot:     outRoot,
 		statePth:    filepath.Join(outRoot, cfg.Reserved, "state.json"),
 		dl:          asset.NewDownloader(cfg.UserAgent, cfg.Timeout, cfg.MaxAssetBytes),
-		httpC:       &http.Client{Timeout: cfg.Timeout},
+		httpC:       httpClient,
+		pool:        cfg.Renderer,
 		robots:      robots.AllowAll(),
 		front:       newFrontier(),
 		logf:        logf,
@@ -142,16 +150,11 @@ func (c *Cloner) Run(ctx context.Context) (Result, error) {
 		}
 	}
 
-	c.pool = browser.New(browser.Options{
-		Headless:      c.cfg.Headless,
-		Workers:       c.cfg.BrowserPages,
-		Settle:        c.cfg.Settle,
-		RenderTimeout: c.cfg.RenderTimeout,
-		Scroll:        c.cfg.Scroll,
-		ChromeBin:     c.cfg.ChromeBin,
-		ControlURL:    c.cfg.ControlURL,
-	})
-	defer func() { _ = c.pool.Close() }()
+	defer func() {
+		if c.pool != nil {
+			_ = c.pool.Close()
+		}
+	}()
 
 	c.loadRobots(ctx)
 	c.setupCrawlDelayLimiter()
@@ -292,10 +295,11 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 		return
 	}
 
-	res, err := c.pool.Render(ctx, j.u.String())
+	res, err := c.capturePage(ctx, j.u.String())
 	if err != nil {
 		var notHTML *browser.ErrNotHTML
-		if errors.As(err, &notHTML) {
+		var fetchedNotHTML *fetchNotHTMLError
+		if errors.As(err, &notHTML) || errors.As(err, &fetchedNotHTML) {
 			// The URL is not a page but a file (a zip, a CSV, a bare image) that
 			// reached the page worker through an extensionless link. Hand it to the
 			// asset downloader, where the size and media policy decides whether to
@@ -304,14 +308,24 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 			c.front.markVisited(key)
 			if c.wantAsset(j.u) {
 				c.enqueueAsset(ctx, j.u, "")
-				c.logf("not a page, fetching as asset (%s): %s", notHTML.ContentType, j.u.String())
+				contentType := ""
+				if notHTML != nil {
+					contentType = notHTML.ContentType
+				} else if fetchedNotHTML != nil {
+					contentType = fetchedNotHTML.ContentType
+				}
+				c.logf("not a page, fetching as asset (%s): %s", contentType, j.u.String())
 			} else {
-				c.logf("not a page, left on the live web (%s): %s", notHTML.ContentType, j.u.String())
+				c.logf("not a page, left on the live web: %s", j.u.String())
 			}
 			return
 		}
 		c.failPage(j.u.String(), fmt.Errorf("render: %w", err))
 		return
+	}
+	sourceURL := j.u
+	if final, parseErr := url.Parse(res.FinalURL); parseErr == nil && final.Scheme != "" && final.Host != "" {
+		sourceURL = final
 	}
 
 	root, err := html.Parse(strings.NewReader(res.HTML))
@@ -342,11 +356,11 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 		}
 	}
 
-	asset.RewriteHTML(root, j.u, sink)
+	asset.RewriteHTML(root, sourceURL, sink)
 	sanitize.CleanTree(root, sanitize.Options{
 		KeepNoscript:   c.cfg.KeepNoscript,
 		MobileReadable: c.cfg.MobileReadable,
-		Banner:         "cloned by kage from " + j.u.String(),
+		Banner:         "cloned by kage from " + sourceURL.String(),
 	})
 
 	var buf strings.Builder
@@ -363,13 +377,78 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 	c.stats.recordPage(c.pagePathKey(j.u), deduped)
 }
 
+// capturePage preserves browser capture as the default and uses the HTTP result
+// directly only in auto mode. Every branch emits a decision so callers can
+// explain why a browser was, or was not, started for a page.
+func (c *Cloner) capturePage(ctx context.Context, rawURL string) (browser.RenderResult, error) {
+	if c.cfg.PageMode == PageModeAuto {
+		fetched, err := fetchPage(ctx, c.httpC, rawURL, c.cfg.UserAgent, c.cfg.Emit)
+		if err == nil {
+			if fetched.Class == fetchUsableStatic {
+				c.emit(Event{Stage: "decision", URL: rawURL, Message: "using static HTTP capture"})
+				return browser.RenderResult{HTML: fetched.HTML, FinalURL: fetched.FinalURL}, nil
+			}
+			c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP response is a dynamic shell; using browser fallback"})
+		} else {
+			var notHTML *fetchNotHTMLError
+			if errors.As(err, &notHTML) {
+				return browser.RenderResult{}, err
+			}
+			var validation *fetchValidationError
+			if errors.As(err, &validation) {
+				c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP static validation failed; using browser fallback"})
+			} else if !isRetryableFetchError(err) {
+				return browser.RenderResult{}, err
+			} else {
+				c.emit(Event{Stage: "decision", URL: rawURL, Message: "HTTP retries exhausted; using browser fallback"})
+			}
+		}
+	}
+	renderer := c.renderer()
+	return renderer.Render(ctx, rawURL)
+}
+
+func (c *Cloner) renderer() PageRenderer {
+	c.rendererMu.Lock()
+	defer c.rendererMu.Unlock()
+	if c.pool == nil {
+		c.pool = browser.New(browser.Options{
+			Headless:      c.cfg.Headless,
+			Workers:       c.cfg.BrowserPages,
+			Settle:        c.cfg.Settle,
+			RenderTimeout: c.cfg.RenderTimeout,
+			Scroll:        c.cfg.Scroll,
+			ChromeBin:     c.cfg.ChromeBin,
+			ControlURL:    c.cfg.ControlURL,
+		})
+	}
+	return c.pool
+}
+
+func (c *Cloner) emit(event Event) {
+	if c.cfg.Emit != nil {
+		c.cfg.Emit(event)
+	}
+}
+
 // waitForCrawlDelay spaces page render starts.
 func (c *Cloner) waitForCrawlDelay(ctx context.Context) bool {
 	if c.crawlLimiter == nil {
 		return true
 	}
-
-	return c.crawlLimiter.Wait(ctx) == nil
+	reservation := c.crawlLimiter.Reserve()
+	if !reservation.OK() {
+		return false
+	}
+	delay := reservation.Delay()
+	if delay > time.Second {
+		c.emit(Event{Stage: "waiting", Wait: delay, Message: "respecting crawl delay"})
+	}
+	if waitContext(ctx, delay) {
+		return true
+	}
+	reservation.CancelAt(time.Now())
+	return false
 }
 
 // processAsset downloads one asset, rewriting CSS references on the way, and
@@ -418,7 +497,8 @@ func (c *Cloner) processAsset(ctx context.Context, j assetItem) {
 func (c *Cloner) failAsset(u, referer string, err error) {
 	c.stats.assetErrors.Add(1)
 	reason := classifyError(err)
-	c.stats.recordFailure(Failure{Kind: "asset", URL: u, Referer: referer, Reason: reason})
+	detail := c.recordCrawlFailure(diagnostics.StageDownload, u, err)
+	c.stats.recordFailure(Failure{Kind: "asset", URL: u, Referer: referer, Reason: reason, Detail: detail})
 	if referer != "" {
 		c.logf("asset error: %s\n    %s\n    referenced by %s", reason, u, referer)
 	} else {
@@ -430,8 +510,56 @@ func (c *Cloner) failAsset(u, referer string, err error) {
 func (c *Cloner) failPage(u string, err error) {
 	c.stats.pageErrors.Add(1)
 	reason := classifyError(err)
-	c.stats.recordFailure(Failure{Kind: "page", URL: u, Reason: reason})
+	detail := c.recordCrawlFailure(diagnostics.StageRender, u, err)
+	c.stats.recordFailure(Failure{Kind: "page", URL: u, Reason: reason, Detail: detail})
 	c.logf("page error: %s\n    %s", reason, u)
+}
+
+func (c *Cloner) recordCrawlFailure(stage diagnostics.Stage, rawURL string, err error) diagnostics.Failure {
+	detail := diagnostics.Failure{
+		RunID:     c.cfg.RunID,
+		URL:       rawURL,
+		Stage:     stage,
+		Code:      "crawl_failure",
+		Message:   classifyError(err),
+		Cause:     err.Error(),
+		Retryable: retryableCrawlError(err),
+		Internal:  &diagnostics.Internal{CauseChain: diagnostics.CauseChain(err)},
+	}
+	setFailureStatus(&detail, err)
+	if c.cfg.FailureSink != nil {
+		if recorded, sinkErr := c.cfg.FailureSink.Record(detail); sinkErr == nil {
+			detail = recorded
+		}
+	}
+	c.emit(Event{Stage: "failure", URL: rawURL, Message: detail.Message, Failure: &detail})
+	return detail
+}
+
+func setFailureStatus(detail *diagnostics.Failure, err error) {
+	var fetched *fetchStatusError
+	if errors.As(err, &fetched) {
+		detail.HTTPStatus = fetched.StatusCode
+		return
+	}
+	var downloaded *asset.StatusError
+	if errors.As(err, &downloaded) {
+		detail.HTTPStatus = downloaded.Code
+	}
+}
+
+func retryableCrawlError(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isRetryableFetchError(err) {
+		return true
+	}
+	var downloaded *asset.StatusError
+	if errors.As(err, &downloaded) {
+		return downloaded.Code == http.StatusTooManyRequests || downloaded.Code >= http.StatusInternalServerError
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "launch chrome")
 }
 
 // classifyError turns an error into a short, human-readable reason for the log

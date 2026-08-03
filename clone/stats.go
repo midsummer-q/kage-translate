@@ -3,6 +3,8 @@ package clone
 import (
 	"sync"
 	"sync/atomic"
+
+	"github.com/tamnd/kage/diagnostics"
 )
 
 // maxRecordedFailures caps how many individual failures Run keeps for the final
@@ -56,6 +58,7 @@ type Failure struct {
 	URL     string
 	Referer string // the page that referenced it, when known
 	Reason  string // e.g. "HTTP 403 Forbidden"
+	Detail  diagnostics.Failure
 }
 
 func (s *stats) recordFailure(f Failure) {

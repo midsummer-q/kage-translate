@@ -77,6 +77,71 @@ func servePNG(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(pngBytes)
 }
 
+func TestDefaultConfigUsesBrowserCapture(t *testing.T) {
+	if got := DefaultConfig().PageMode; got != PageModeBrowser {
+		t.Fatalf("DefaultConfig PageMode = %q, want %q", got, PageModeBrowser)
+	}
+}
+
+type fakeRenderer struct {
+	calls []string
+	html  string
+}
+
+func (r *fakeRenderer) Render(_ context.Context, rawURL string) (browser.RenderResult, error) {
+	r.calls = append(r.calls, rawURL)
+	return browser.RenderResult{HTML: r.html, FinalURL: rawURL}, nil
+}
+
+func (r *fakeRenderer) Close() error { return nil }
+
+func TestCloneAutoFallsBackOnlyForDynamicPages(t *testing.T) {
+	static := `<html><body><h1>Static page</h1><p>` + strings.Repeat("useful text ", 20) + `</p><a href="/shell">shell</a></body></html>`
+	shell := `<html><body><div id="app"></div><script src="/app.js"></script></body></html>`
+	rendered := `<html><body><h1>Rendered shell</h1><p>` + strings.Repeat("rendered content ", 20) + `</p></body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(static))
+		case "/shell":
+			_, _ = w.Write([]byte(shell))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	seed, err := urlx.ParseSeed(srv.URL)
+	if err != nil {
+		t.Fatalf("parse seed: %v", err)
+	}
+	renderer := &fakeRenderer{html: rendered}
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.PageMode = PageModeAuto
+	cfg.Renderer = renderer
+	cfg.RespectRobots = false
+	cfg.FollowSitemap = false
+	cfg.Persist = false
+	cfg.Workers = 1
+	cfg.AssetWorkers = 1
+
+	res, err := New(seed, cfg, t.Logf).Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Pages != 2 {
+		t.Fatalf("pages = %d, want 2", res.Pages)
+	}
+	if len(renderer.calls) != 1 || renderer.calls[0] != srv.URL+"/shell" {
+		t.Fatalf("renderer calls = %#v, want only shell", renderer.calls)
+	}
+	if got := readFile(t, filepath.Join(res.OutDir, "shell", "index.html")); !strings.Contains(got, "Rendered shell") {
+		t.Fatalf("shell output did not use renderer result: %s", got)
+	}
+}
+
 func TestCloneEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("clone end-to-end drives Chrome; skipped under -short")
@@ -227,6 +292,23 @@ func TestCrawlDelayFlagOverridesRobots(t *testing.T) {
 	}
 	if elapsed > 150*time.Millisecond {
 		t.Fatalf("second crawl-delay wait = %v, override likely ignored", elapsed)
+	}
+}
+
+func TestCrawlDelayEmitsLongWait(t *testing.T) {
+	seed, _ := urlx.ParseSeed("https://ex.com")
+	cfg := DefaultConfig()
+	cfg.CrawlDelay = 1100 * time.Millisecond
+	var events []Event
+	cfg.Emit = func(event Event) { events = append(events, event) }
+	c := New(seed, cfg, nil)
+	c.setupCrawlDelayLimiter()
+
+	if !c.waitForCrawlDelay(context.Background()) || !c.waitForCrawlDelay(context.Background()) {
+		t.Fatal("crawl delay wait returned false")
+	}
+	if len(events) != 1 || events[0].Stage != "waiting" || events[0].Wait <= time.Second {
+		t.Fatalf("events = %#v, want one wait over a second", events)
 	}
 }
 

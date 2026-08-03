@@ -155,10 +155,24 @@ func runClone(ctx context.Context, arg string, f *cloneFlags) error {
 	cfg.Persist = !f.noResume
 	cfg.Refresh = f.refresh
 	cfg.Force = f.force
+	// clone remains browser-first by default. siteflow opts into adaptive capture
+	// through the library configuration rather than changing this established CLI.
+	cfg.PageMode = clone.PageModeBrowser
 
 	logf := func(format string, args ...any) {
 		if !f.quiet {
 			fmt.Fprintln(os.Stderr, styleDim.Render(fmt.Sprintf(format, args...)))
+		}
+	}
+	cfg.Emit = func(event clone.Event) {
+		if f.quiet {
+			return
+		}
+		switch event.Stage {
+		case "waiting":
+			fmt.Fprintln(os.Stderr, styleDim.Render(fmt.Sprintf("waiting %s: %s", event.Wait.Round(time.Second), event.Message)))
+		case "http", "decision":
+			fmt.Fprintln(os.Stderr, styleDim.Render(event.Message+": "+event.URL))
 		}
 	}
 

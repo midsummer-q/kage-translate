@@ -4,12 +4,43 @@
 package clone
 
 import (
+	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/tamnd/kage/browser"
+	"github.com/tamnd/kage/diagnostics"
 	"github.com/tamnd/kage/urlx"
 )
+
+// PageMode selects how page HTML is captured. Browser keeps the established
+// clone behavior; auto probes HTTP first and renders only when the response is
+// a dynamic shell or cannot be recovered through the bounded HTTP policy.
+type PageMode string
+
+const (
+	PageModeBrowser PageMode = "browser"
+	PageModeAuto    PageMode = "auto"
+)
+
+// PageRenderer is the browser-facing part of a clone run. Supplying one is
+// useful for callers that already manage a renderer and for deterministic tests.
+type PageRenderer interface {
+	Render(context.Context, string) (browser.RenderResult, error)
+	Close() error
+}
+
+// Event exposes capture decisions to interactive callers without coupling the
+// crawler to a particular terminal UI.
+type Event struct {
+	Stage   string
+	URL     string
+	Wait    time.Duration
+	Message string
+	Failure *diagnostics.Failure
+}
 
 // DefaultOutDir is where mirrors land unless --out overrides it: a per-user data
 // directory ($HOME/data/kage) so clones from anywhere collect in one place,
@@ -75,6 +106,13 @@ type Config struct {
 	Refresh bool
 	Force   bool
 	Persist bool
+
+	PageMode    PageMode
+	HTTPClient  *http.Client
+	Renderer    PageRenderer
+	Emit        func(Event)
+	FailureSink diagnostics.Sink
+	RunID       string
 }
 
 // DefaultUserAgent is a current desktop Chrome UA, used by the asset fetcher and
@@ -128,6 +166,7 @@ func DefaultConfig() Config {
 		Headless:        true,
 		Resume:          true,
 		Persist:         true,
+		PageMode:        PageModeBrowser,
 	}
 }
 
