@@ -92,6 +92,19 @@ type fakeRenderer struct {
 	html  string
 }
 
+func TestFailureAccountingIsUncappedWhileDetailsRemainBounded(t *testing.T) {
+	stats := &stats{}
+	for i := 0; i < maxRecordedFailures+25; i++ {
+		stats.recordFailure(Failure{Kind: "page"})
+	}
+	if got := stats.failureCount(); got != maxRecordedFailures+25 {
+		t.Fatalf("failure total = %d", got)
+	}
+	if got := len(stats.recordedFailures()); got != maxRecordedFailures {
+		t.Fatalf("retained failures = %d", got)
+	}
+}
+
 func (r *fakeRenderer) Render(_ context.Context, rawURL string) (browser.RenderResult, error) {
 	r.calls = append(r.calls, rawURL)
 	return browser.RenderResult{HTML: r.html, FinalURL: rawURL}, nil

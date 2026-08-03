@@ -22,6 +22,7 @@ type stats struct {
 	pageErrors   atomic.Int64
 	assetErrors  atomic.Int64
 	skipped      atomic.Int64 // robots-disallowed or out of budget
+	failureTotal atomic.Int64
 
 	muPaths  sync.Mutex
 	seenPath map[string]struct{}
@@ -62,12 +63,15 @@ type Failure struct {
 }
 
 func (s *stats) recordFailure(f Failure) {
+	s.failureTotal.Add(1)
 	s.muFail.Lock()
 	if len(s.failures) < maxRecordedFailures {
 		s.failures = append(s.failures, f)
 	}
 	s.muFail.Unlock()
 }
+
+func (s *stats) failureCount() int64 { return s.failureTotal.Load() }
 
 func (s *stats) recordedFailures() []Failure {
 	s.muFail.Lock()
@@ -82,26 +86,28 @@ func (s *stats) recordedFailures() []Failure {
 // distinct URL paths those represent once query strings are ignored. The
 // difference, Pages-PagePaths, is the number of query-string variants.
 type Progress struct {
-	Pages        int64
-	PagePaths    int64
-	PagesLinked  int64
-	Assets       int64
-	AssetSkipped int64
-	PageErrors   int64
-	AssetErrors  int64
-	Skipped      int64
+	Pages         int64
+	PagePaths     int64
+	PagesLinked   int64
+	Assets        int64
+	AssetSkipped  int64
+	PageErrors    int64
+	AssetErrors   int64
+	Skipped       int64
+	FailuresTotal int64
 }
 
 func (s *stats) snapshot() Progress {
 	return Progress{
-		Pages:        s.pages.Load(),
-		PagePaths:    s.pagePaths.Load(),
-		PagesLinked:  s.pagesLinked.Load(),
-		Assets:       s.assets.Load(),
-		AssetSkipped: s.assetSkipped.Load(),
-		PageErrors:   s.pageErrors.Load(),
-		AssetErrors:  s.assetErrors.Load(),
-		Skipped:      s.skipped.Load(),
+		Pages:         s.pages.Load(),
+		PagePaths:     s.pagePaths.Load(),
+		PagesLinked:   s.pagesLinked.Load(),
+		Assets:        s.assets.Load(),
+		AssetSkipped:  s.assetSkipped.Load(),
+		PageErrors:    s.pageErrors.Load(),
+		AssetErrors:   s.assetErrors.Load(),
+		Skipped:       s.skipped.Load(),
+		FailuresTotal: s.failureTotal.Load(),
 	}
 }
 

@@ -73,7 +73,7 @@ func runTranslateSiteCommand(cmd *cobra.Command, rawURL string, flags *translate
 		return siteExit(1, err)
 	}
 	summary, runErr := runSiteFlow(cmd.Context(), cfg, provider, func(event siteflow.Event) { renderSiteEvent(cmd.ErrOrStderr(), event) })
-	printSiteSummary(cmd, summary)
+	printSiteSummary(cmd, cfg.OutDir, summary)
 	for _, failure := range summary.Failures {
 		renderFailure(cmd.ErrOrStderr(), failure)
 	}
@@ -81,7 +81,7 @@ func runTranslateSiteCommand(cmd *cobra.Command, rawURL string, flags *translate
 		return siteExit(130, errors.New("翻译已中断，断点状态已经保存"))
 	}
 	if runErr != nil {
-		return siteExit(1, runErr)
+		return &ExitError{Code: 1, Err: errors.New("网站翻译失败；请查看公开报告了解详情")}
 	}
 	if len(summary.Failures) > 0 || len(summary.Translation.Failed) > 0 || summary.Clone.Failed > 0 {
 		return siteExit(2, fmt.Errorf("有 %d 个页面未完成", siteFailedCount(summary)))
@@ -142,9 +142,9 @@ func siteFailedCount(summary siteflow.Summary) int {
 	}
 	return len(summary.Translation.Failed) + summary.Clone.Failed
 }
-func printSiteSummary(cmd *cobra.Command, summary siteflow.Summary) {
-	if value := safePublicPath(summary.OutDir); value != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", value)
+func printSiteSummary(cmd *cobra.Command, publicOut string, summary siteflow.Summary) {
+	if publicOut != "" {
+		fmt.Fprintf(cmd.OutOrStdout(), "输出目录：%s\n", publicOut)
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "采集页面：%d  资源：%d  跳过：%d  失败：%d\n", summary.Clone.Pages, summary.Clone.Assets, summary.Clone.Skipped, summary.Clone.Failed)
 	fmt.Fprintf(cmd.OutOrStdout(), "翻译页面：%d  成功：%d  失败：%d  缓存命中：%d  API 请求：%d\n", len(summary.Translation.Selected), len(summary.Translation.Succeeded), len(summary.Translation.Failed), summary.Translation.CacheHits, summary.Translation.APIRequests)

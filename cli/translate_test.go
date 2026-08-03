@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -139,6 +141,44 @@ func TestTranslateCommandRendersStructuredFinalFailure(t *testing.T) {
 	err := cmd.Execute()
 	if exitCode(err) != 2 || !strings.Contains(stderr.String(), "大模型响应校验") || !strings.Contains(stderr.String(), "json_syntax_error") {
 		t.Fatalf("final structured failure was not rendered: err=%v stderr=%q", err, stderr.String())
+	}
+}
+
+func TestTranslateCommandPersistsDeepSeekFailureWithoutTerminalLeak(t *testing.T) {
+	const body = `{"choices":["PRIVATE_PROVIDER_BODY"]}`
+	source, out := t.TempDir(), filepath.Join(t.TempDir(), "translated")
+	oldGetenv, oldRun := translationGetenv, runTranslation
+	defer func() { translationGetenv, runTranslation = oldGetenv, oldRun }()
+	translationGetenv = func(string) string { return "sk-do-not-print" }
+	runTranslation = func(_ context.Context, cfg core.Config, _ core.Provider, _ core.EmitFunc) (core.Result, error) {
+		recorded, err := cfg.FailureSink.Record(diagnostics.Failure{Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", ResponseLength: len(body), Internal: &diagnostics.Internal{ResponseBody: body}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		public, err := os.ReadFile(recorded.PublicReportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		internal, err := os.ReadFile(recorded.DiagnosticPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(public), "PRIVATE_PROVIDER_BODY") || !strings.Contains(string(internal), "PRIVATE_PROVIDER_BODY") {
+			t.Fatalf("diagnostic pair public=%q internal=%q", public, internal)
+		}
+		return core.Result{OutDir: cfg.OutDir, Report: core.Report{Failed: []string{"a.html"}, Failures: []core.PageFailure{{RelPath: "a.html", Detail: recorded}}}}, nil
+	}
+	var stderr bytes.Buffer
+	cmd := newTranslateCmd()
+	cmd.SetArgs([]string{source, "--out", out})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&stderr)
+	err := cmd.Execute()
+	if exitCode(err) != 2 || strings.Contains(stderr.String(), body) || strings.Contains(stderr.String(), ".kage") || strings.Contains(stderr.String(), "sk-do-not-print") {
+		t.Fatalf("unsafe terminal: err=%v stderr=%q", err, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(out, ".kage", "diagnostics")); err != nil {
+		t.Fatalf("expected .kage diagnostics: %v", err)
 	}
 }
 

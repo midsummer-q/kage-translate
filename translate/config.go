@@ -39,6 +39,7 @@ type Config struct {
 	Workers          int
 	Reserved         string
 	FailureSink      diagnostics.Sink
+	Progress         func(Event)
 	RunID            string
 }
 

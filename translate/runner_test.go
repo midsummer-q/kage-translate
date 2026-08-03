@@ -489,6 +489,8 @@ func TestRunSplitsFormatInvalidBatchesUntilOnlyBadNodeFails(t *testing.T) {
 	provider := &formatFailingProvider{failText: "BAD"}
 	cfg := fixtureConfig(t, `<main><p>GOOD A</p><p>BAD</p><p>GOOD B</p></main>`)
 	cfg.BatchSize = 4
+	var progress []Event
+	cfg.Progress = func(event Event) { progress = append(progress, event) }
 	sink := &recordingSink{}
 	cfg.FailureSink = sink
 	result, err := Run(context.Background(), cfg, provider, nil)
@@ -508,6 +510,18 @@ func TestRunSplitsFormatInvalidBatchesUntilOnlyBadNodeFails(t *testing.T) {
 	if len(sink.failures) != 1 || sink.failures[0].RelPath != "page.html" {
 		t.Fatalf("sink failures = %+v", sink.failures)
 	}
+	if !containsProgressStage(progress, "batch_shrinking") {
+		t.Fatalf("missing real split progress: %+v", progress)
+	}
+}
+
+func containsProgressStage(events []Event, want string) bool {
+	for _, event := range events {
+		if event.Stage == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRunReportsProtectedMarkerMismatchAfterFallback(t *testing.T) {

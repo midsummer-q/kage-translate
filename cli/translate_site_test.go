@@ -65,7 +65,7 @@ func TestTranslateSiteCommandMapsResultsAndKeepsSecretPrivate(t *testing.T) {
 	}{
 		{"success", siteflow.Summary{OutDir: "public", Translation: translate.Report{Selected: []string{"a"}, Succeeded: []string{"a"}}}, nil, 0},
 		{"partial", siteflow.Summary{OutDir: "public", Translation: translate.Report{Selected: []string{"a"}, Failed: []string{"a"}}}, nil, 2},
-		{"fatal", siteflow.Summary{}, errors.New(secret + ` C:\private\.kage\run.json`), 1},
+		{"fatal", siteflow.Summary{}, errors.New(secret + ` C:\private\.kage\run.json PRIVATE_RUNNER_BODY`), 1},
 		{"cancelled", siteflow.Summary{Cancelled: true}, context.Canceled, 130},
 	}
 	for _, tt := range tests {
@@ -85,7 +85,7 @@ func TestTranslateSiteCommandMapsResultsAndKeepsSecretPrivate(t *testing.T) {
 			if got := exitCode(err); got != tt.code {
 				t.Fatalf("code=%d err=%v", got, err)
 			}
-			if got := stdout.String() + stderr.String() + errorText(err); strings.Contains(got, secret) || strings.Contains(got, ".kage") {
+			if got := stdout.String() + stderr.String() + errorText(err); strings.Contains(got, secret) || strings.Contains(got, ".kage") || strings.Contains(got, "PRIVATE_RUNNER_BODY") {
 				t.Fatalf("secret leaked: %q", got)
 			}
 		})

@@ -3,69 +3,56 @@ package cli
 import (
 	"fmt"
 	"io"
-	"path/filepath"
+	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/tamnd/kage/diagnostics"
 	"github.com/tamnd/kage/siteflow"
 )
 
-// renderFailure displays the safe, actionable portion of a structured failure.
-// It deliberately never dereferences Failure.Internal or prints a private path.
+const maxTerminalValue = 240
+
 func renderFailure(w io.Writer, failure diagnostics.Failure) {
 	stage := failureStageLabel(failure.Stage)
 	if stage == "" {
 		stage = "处理"
 	}
 	fmt.Fprintf(w, "翻译失败：%s", stage)
-	if value := safeDetail(failure.URL); value != "" {
+	if value := safeURL(failure.URL); value != "" {
 		fmt.Fprintf(w, "\n  页面：%s", value)
 	}
-	if value := safeDetail(failure.RelPath); value != "" {
+	if value := safeRelativePath(failure.RelPath); value != "" {
 		fmt.Fprintf(w, "\n  本地路径：%s", value)
 	}
-	if failure.Code != "" {
-		fmt.Fprintf(w, "\n  代码：%s", safeDetail(failure.Code))
+	if code := safeCode(failure.Code); code != "" {
+		fmt.Fprintf(w, "\n  代码：%s", code)
+		if subcode := safeCode(failure.Subcode); subcode != "" {
+			fmt.Fprintf(w, " / %s", subcode)
+		}
 	}
-	if failure.Subcode != "" {
-		fmt.Fprintf(w, " / %s", safeDetail(failure.Subcode))
+	if failure.Cause != "" || failure.Message != "" {
+		fmt.Fprint(w, "\n  详情：已记录")
 	}
-	if value := safeDetail(failure.Message); value != "" {
-		fmt.Fprintf(w, "\n  说明：%s", value)
-	}
-	if value := safeDetail(failure.Cause); value != "" {
-		fmt.Fprintf(w, "\n  原因：%s", value)
-	}
-	if failure.HTTPStatus != 0 {
+	if failure.HTTPStatus > 0 {
 		fmt.Fprintf(w, "\n  HTTP 状态：%d", failure.HTTPStatus)
 	}
-	if failure.ResponseLength != 0 {
+	if failure.ResponseLength > 0 {
 		fmt.Fprintf(w, "\n  响应长度：%d", failure.ResponseLength)
 	}
-	if value := safeDetail(diagnostics.Preview(failure.ResponsePreview, 500)); value != "" {
-		fmt.Fprintf(w, "\n  响应预览：%s", value)
+	if failure.ResponsePreview != "" {
+		fmt.Fprint(w, "\n  响应预览：已省略")
 	}
-	for _, attempt := range failure.Attempts {
-		fmt.Fprintf(w, "\n  尝试：%s", safeDetail(attempt.Action))
-		if value := safeDetail(attempt.Outcome); value != "" {
-			fmt.Fprintf(w, "（%s）", value)
-		}
-		if attempt.Count != 0 {
-			fmt.Fprintf(w, " [%d]", attempt.Count)
-		}
+	if len(failure.Attempts) > 0 {
+		fmt.Fprintf(w, "\n  已执行重试：%d 次", len(failure.Attempts))
 	}
-	for _, advice := range failure.Advice {
-		if value := safeDetail(advice); value != "" {
-			fmt.Fprintf(w, "\n  建议：%s", value)
-		}
+	if hasRetryFailedAdvice(failure.Advice) {
+		fmt.Fprint(w, "\n  建议：可使用 --retry-failed")
 	}
-	if value := safePublicPath(failure.PublicReportPath); value != "" {
+	if value := safePublicReportPath(failure.PublicReportPath); value != "" {
 		fmt.Fprintf(w, "\n  公开报告：%s", value)
 	}
-	if value := safeDiagnosticName(failure.DiagnosticPath); value != "" {
-		fmt.Fprintf(w, "\n  诊断文件：%s", value)
-	}
-	fprintln(w)
+	fmt.Fprintln(w)
 }
 
 func renderSiteEvent(w io.Writer, event siteflow.Event) {
@@ -75,19 +62,16 @@ func renderSiteEvent(w io.Writer, event siteflow.Event) {
 	} else {
 		fmt.Fprint(w, label)
 	}
-	if value := safeDetail(event.Message); value != "" {
+	if value := safeURL(event.URL); value != "" {
 		fmt.Fprintf(w, "：%s", value)
 	}
-	if value := safeDetail(event.URL); value != "" {
-		fmt.Fprintf(w, "：%s", value)
-	}
-	if value := safeDetail(event.RelPath); value != "" {
+	if value := safeRelativePath(event.RelPath); value != "" {
 		fmt.Fprintf(w, "：%s", value)
 	}
 	if event.Total > 0 {
 		fmt.Fprintf(w, "（%d/%d）", event.Completed, event.Total)
 	}
-	fprintln(w)
+	fmt.Fprintln(w)
 	if event.Failure != nil {
 		renderFailure(w, *event.Failure)
 	}
@@ -140,21 +124,79 @@ func siteEventLabel(phase, status string) string {
 	return "处理中"
 }
 
-func safeDetail(value string) string {
+func safeURL(value string) string {
+	parsed, err := url.Parse(diagnostics.Redact(value))
+	if err != nil || parsed == nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	return boundedTerminalText(parsed.Scheme + "://" + parsed.Host + parsed.EscapedPath())
+}
+
+func safeRelativePath(value string) string {
+	value = strings.ReplaceAll(diagnostics.Redact(value), "\\", "/")
+	if value == "" || strings.HasPrefix(value, "/") || strings.Contains(value, ":") || strings.Contains(value, "//") || hasPrivateComponent(value) {
+		return ""
+	}
+	for _, component := range strings.Split(value, "/") {
+		if component == "" || component == "." || component == ".." {
+			return ""
+		}
+	}
+	return boundedTerminalText(value)
+}
+
+func safeCode(value string) string {
 	value = diagnostics.Redact(value)
-	if strings.Contains(strings.ToLower(strings.ReplaceAll(value, "\\", "/")), "/.kage/") {
+	if value == "" || len(value) > maxTerminalValue || hasPrivateComponent(value) {
+		return ""
+	}
+	for _, r := range value {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.') {
+			return ""
+		}
+	}
+	return value
+}
+
+func safePublicReportPath(value string) string {
+	value = safeRelativePath(value)
+	if value == "" {
+		return ""
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) < 3 || parts[0] != "reports" || parts[1] != "errors" {
 		return ""
 	}
 	return value
 }
 
-func safePublicPath(value string) string { return safeDetail(value) }
-
-func safeDiagnosticName(value string) string {
-	if value == "" {
-		return ""
+func hasPrivateComponent(value string) bool {
+	for _, component := range strings.FieldsFunc(strings.ReplaceAll(value, "\\", "/"), func(r rune) bool { return r == '/' }) {
+		if strings.EqualFold(component, ".kage") || strings.EqualFold(component, "_kage") {
+			return true
+		}
 	}
-	return diagnostics.Redact(filepath.Base(value))
+	return false
 }
 
-func fprintln(w io.Writer) { fmt.Fprintln(w) }
+func boundedTerminalText(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, value)
+	if len([]rune(value)) > maxTerminalValue {
+		return string([]rune(value)[:maxTerminalValue]) + "…"
+	}
+	return value
+}
+
+func hasRetryFailedAdvice(advice []string) bool {
+	for _, value := range advice {
+		if strings.Contains(diagnostics.Redact(value), "--retry-failed") {
+			return true
+		}
+	}
+	return false
+}

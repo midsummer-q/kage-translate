@@ -75,7 +75,7 @@ func runTranslateCommand(cmd *cobra.Command, source string, flags *translateFlag
 	cfg.Model = flags.model
 	cfg.BatchSize = flags.batchSize
 	cfg.Workers = flags.workers
-	cfg.FailureSink = &diagnostics.Store{PublicRoot: filepath.Join(cfg.OutDir, "reports", "errors"), InternalRoot: filepath.Join(cfg.OutDir, "_kage", "diagnostics")}
+	cfg.FailureSink = &diagnostics.Store{PublicRoot: filepath.Join(cfg.OutDir, "reports", "errors"), InternalRoot: filepath.Join(cfg.OutDir, ".kage", "diagnostics")}
 	if err := cfg.Validate(); err != nil {
 		return &ExitError{Code: 1, Err: fmt.Errorf("翻译参数无效：%w", err)}
 	}

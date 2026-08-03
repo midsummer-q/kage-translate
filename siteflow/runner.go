@@ -130,6 +130,7 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	translateCfg.Model = cfg.Model
 	translateCfg.GlossaryPath = cfg.GlossaryPath
 	translateCfg.FailureSink = store
+	translateCfg.Progress = func(event translate.Event) { emitTranslateEvent(emit, event) }
 	translateCfg.RunID = cfg.RunID
 	applyTranslateOverrides(&translateCfg, cfg.Overrides)
 	_, snapshotExists, snapshotErr := translate.LoadConfigSnapshot(layout.TranslatedRoot)
@@ -260,7 +261,11 @@ func emitCloneEvent(emit func(Event), event clone.Event) {
 	if emit == nil {
 		return
 	}
-	emit(Event{Phase: "capture", Status: event.Stage, Message: event.Message, URL: event.URL, Wait: event.Wait, Failure: event.Failure})
+	status := event.Stage
+	if event.Stage == "decision" && strings.Contains(strings.ToLower(event.Message), "browser fallback") {
+		status = "browser_fallback"
+	}
+	emit(Event{Phase: "capture", Status: status, Message: event.Message, URL: event.URL, Wait: event.Wait, Failure: event.Failure})
 }
 
 func emitTranslateEvent(emit func(Event), event translate.Event) {
@@ -328,7 +333,11 @@ func summaryFailures(seed *url.URL, cfg clone.Config, cloneResult clone.Result, 
 }
 
 func publicCloneSummary(seed *url.URL, cfg clone.Config, result clone.Result) CloneSummary {
-	return CloneSummary{Pages: counterInt(result.Pages), Assets: counterInt(result.Assets), Skipped: counterInt(result.Skipped), Failed: len(cloneFailurePaths(seed, cfg, result))}
+	failed := result.FailuresTotal
+	if failed == 0 && len(result.Failures) > 0 {
+		failed = int64(len(cloneFailurePaths(seed, cfg, result)))
+	}
+	return CloneSummary{Pages: counterInt(result.Pages), Assets: counterInt(result.Assets), Skipped: counterInt(result.Skipped), Failed: counterInt(failed)}
 }
 
 func counterInt(value int64) int {

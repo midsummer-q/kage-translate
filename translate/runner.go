@@ -329,7 +329,7 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 		if end > len(missing) {
 			end = len(missing)
 		}
-		batchTranslations, requests, failure, translateErr := runner.translateAdaptive(ctx, segmentDocument, missing[start:end], &[]diagnostics.Attempt{})
+		batchTranslations, requests, failure, translateErr := runner.translateAdaptive(ctx, page.RelPath, segmentDocument, missing[start:end], &[]diagnostics.Attempt{})
 		outcome.apiRequests += requests
 		if translateErr != nil {
 			if ctx.Err() != nil || errors.Is(translateErr, context.Canceled) || errors.Is(translateErr, context.DeadlineExceeded) {
@@ -546,11 +546,11 @@ func publicFailure(failure diagnostics.Failure) diagnostics.Failure {
 }
 
 // translateAdaptive isolates malformed provider responses without discarding good work.
-func (runner *runCoordinator) translateAdaptive(ctx context.Context, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt) (map[string]string, int, *diagnostics.Failure, error) {
-	return runner.translateAdaptiveItems(ctx, document, items, attempts, false)
+func (runner *runCoordinator) translateAdaptive(ctx context.Context, relPath string, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt) (map[string]string, int, *diagnostics.Failure, error) {
+	return runner.translateAdaptiveItems(ctx, relPath, document, items, attempts, false)
 }
 
-func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt, singletonRetry bool) (map[string]string, int, *diagnostics.Failure, error) {
+func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, relPath string, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt, singletonRetry bool) (map[string]string, int, *diagnostics.Failure, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, nil, err
 	}
@@ -572,13 +572,14 @@ func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, docume
 		failure := classifyProviderFailure(providerErr)
 		failure.Attempts = append(failure.Attempts, (*attempts)...)
 		if errors.As(providerErr, &typed) && typed.Kind == ProviderErrorResponseValidation && len(items) > 1 {
+			runner.emitProgress(Event{Stage: "batch_shrinking", Action: "batch_shrinking", RelPath: relPath})
 			middle := len(items) / 2
-			left, leftRequests, leftFailure, leftErr := runner.translateAdaptiveItems(ctx, document, items[:middle], attempts, false)
+			left, leftRequests, leftFailure, leftErr := runner.translateAdaptiveItems(ctx, relPath, document, items[:middle], attempts, false)
 			requests += leftRequests
 			if leftErr != nil {
 				return left, requests, leftFailure, leftErr
 			}
-			right, rightRequests, rightFailure, rightErr := runner.translateAdaptiveItems(ctx, document, items[middle:], attempts, false)
+			right, rightRequests, rightFailure, rightErr := runner.translateAdaptiveItems(ctx, relPath, document, items[middle:], attempts, false)
 			requests += rightRequests
 			if rightErr != nil {
 				return right, requests, rightFailure, rightErr
@@ -641,7 +642,7 @@ func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, docume
 			translations[item.segment.ID] = stored
 			continue
 		}
-		single, singletonRequests, singletonFailure, singletonErr := runner.translateAdaptiveItems(ctx, document, []keyedSegment{item}, attempts, true)
+		single, singletonRequests, singletonFailure, singletonErr := runner.translateAdaptiveItems(ctx, relPath, document, []keyedSegment{item}, attempts, true)
 		requests += singletonRequests
 		if singletonErr != nil || singletonFailure != nil {
 			return nil, requests, singletonFailure, singletonErr
@@ -651,6 +652,12 @@ func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, docume
 		}
 	}
 	return translations, requests, nil, nil
+}
+
+func (runner *runCoordinator) emitProgress(event Event) {
+	if runner.cfg.Progress != nil {
+		runner.cfg.Progress(event)
+	}
 }
 
 func validBatchTranslations(segments []Segment, translations map[string]string) bool {

@@ -45,6 +45,17 @@ func TestResolveLayoutCreatesSeparatedPrivateAndPublicRoots(t *testing.T) {
 	}
 }
 
+func TestPublicCloneSummaryUsesUncappedFailureTotal(t *testing.T) {
+	seed, err := urlx.ParseSeed("https://example.test/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := clone.Result{Progress: clone.Progress{FailuresTotal: 125}, Failures: make([]clone.Failure, 100)}
+	if got := publicCloneSummary(seed, clone.DefaultConfig(), result); got.Failed != 125 || len(result.Failures) != 100 {
+		t.Fatalf("summary=%+v retained=%d", got, len(result.Failures))
+	}
+}
+
 func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -109,6 +120,18 @@ func TestRunCapturesTranslatesAndPublishesPrivateWorkflow(t *testing.T) {
 	if len(events) == 0 || events[len(events)-1].Phase != "complete" {
 		t.Fatalf("events=%+v", events)
 	}
+	if !hasEventStatus(events, "browser_fallback") || !hasEventStatus(events, "batch_shrinking") {
+		t.Fatalf("missing canonical engine progress events: %+v", events)
+	}
+}
+
+func hasEventStatus(events []Event, want string) bool {
+	for _, event := range events {
+		if event.Status == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRunResumesCaptureAndTranslationWithoutFreshRequests(t *testing.T) {
