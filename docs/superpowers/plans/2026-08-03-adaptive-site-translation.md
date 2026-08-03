@@ -963,6 +963,7 @@ git commit -m "feat: expose adaptive translate-site command"
 - Modify: `pack/pack_test.go`
 - Modify: `translate/compatibility_test.go`
 - Create: `siteflow/compatibility_test.go`
+- Modify: `siteflow/publish.go`
 
 **Interfaces:**
 - Consumes: the completed one-command CLI and public output layout.
@@ -1017,7 +1018,7 @@ git diff --check
 - [ ] **Step 7: Commit documentation and compatibility coverage**
 
 ```powershell
-git add README.md README.zh-CN.md docs/translation.md docs/content/getting-started/quick-start.md docs/content/reference/cli.md .gitignore cli/serve.go cli/serve_test.go pack/zim.go pack/pack_test.go translate/compatibility_test.go siteflow/compatibility_test.go
+git add README.md README.zh-CN.md docs/translation.md docs/content/getting-started/quick-start.md docs/content/reference/cli.md .gitignore cli/serve.go cli/serve_test.go pack/zim.go pack/pack_test.go translate/compatibility_test.go siteflow/compatibility_test.go siteflow/publish.go
 git commit -m "docs: explain adaptive site translation"
 ```
 
