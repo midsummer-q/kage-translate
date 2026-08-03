@@ -420,7 +420,7 @@ func (provider *markerSplitFallbackProvider) Translate(_ context.Context, segmen
 	for _, segment := range segments {
 		text := strings.ReplaceAll(segment.Text, "How to use shell commands inside ", "如何在 ")
 		text = strings.ReplaceAll(text, "GDB", "GDB 中使用 shell 命令")
-		if strings.Count(segment.Text, "[[KAGE_T") > 1 {
+		if strings.Contains(segment.Text, "[[KAGE_T") {
 			text = strings.Replace(text, "[[/KAGE_T0]]", "", 1)
 		}
 		translations[segment.ID] = text

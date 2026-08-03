@@ -538,15 +538,18 @@ func (runner *runCoordinator) translateTextNodes(ctx context.Context, segment Se
 	requests := 0
 	var combined strings.Builder
 	for _, part := range parts {
-		result, err := runner.provider.Translate(ctx, []Segment{part}, runner.cfg.TargetLanguage, runner.glossary)
+		request := []Segment{part.request}
+		result, err := runner.provider.Translate(ctx, request, runner.cfg.TargetLanguage, runner.glossary)
 		requests += result.APIRequests
 		if err != nil {
 			return "", requests, err
 		}
-		if result.APIRequests < 0 || !validBatchTranslations([]Segment{part}, result.Translations) {
+		if result.APIRequests < 0 || !validBatchTranslations(request, result.Translations) {
 			return "", requests, &ProviderError{Kind: ProviderErrorResponseValidation}
 		}
-		combined.WriteString(result.Translations[part.ID])
+		combined.WriteString(part.open)
+		combined.WriteString(result.Translations[part.request.ID])
+		combined.WriteString(part.close)
 	}
 	return combined.String(), requests, nil
 }

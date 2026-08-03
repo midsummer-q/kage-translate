@@ -347,10 +347,18 @@ func (document *SegmentDocument) Render() ([]byte, error) {
 	return output.Bytes(), nil
 }
 
-func splitSegmentTextNodes(segment Segment) []Segment {
+type textNodeSegment struct {
+	request Segment
+	open    string
+	close   string
+}
+
+func splitSegmentTextNodes(segment Segment) []textNodeSegment {
 	matches := anyMarkerPattern.FindAllStringIndex(segment.Text, -1)
-	parts := make([]Segment, 0, len(matches)/2)
+	parts := make([]textNodeSegment, 0, len(matches)/2)
 	start := -1
+	contentStart := -1
+	open := ""
 	expectedClose := ""
 	for _, match := range matches {
 		token := segment.Text[match[0]:match[1]]
@@ -363,12 +371,20 @@ func splitSegmentTextNodes(segment Segment) []Segment {
 				return nil
 			}
 			start = match[0]
+			contentStart = match[1]
+			open = token
 			expectedClose = "[[/KAGE_T" + index + "]]"
 			continue
 		}
 		if start >= 0 && token == expectedClose {
-			parts = append(parts, Segment{ID: segment.ID, Text: segment.Text[start:match[1]]})
+			parts = append(parts, textNodeSegment{
+				request: Segment{ID: segment.ID, Text: segment.Text[contentStart:match[0]]},
+				open:    open,
+				close:   token,
+			})
 			start = -1
+			contentStart = -1
+			open = ""
 			expectedClose = ""
 		}
 	}
@@ -377,7 +393,9 @@ func splitSegmentTextNodes(segment Segment) []Segment {
 	}
 	var joined strings.Builder
 	for _, part := range parts {
-		joined.WriteString(part.Text)
+		joined.WriteString(part.open)
+		joined.WriteString(part.request.Text)
+		joined.WriteString(part.close)
 	}
 	if joined.String() != segment.Text {
 		return nil
