@@ -358,7 +358,7 @@ func splitSegmentTextNodes(segment Segment) []textNodeSegment {
 	parts := make([]textNodeSegment, 0, len(matches)/2)
 	start := -1
 	contentStart := -1
-	open := ""
+	cursor := 0
 	expectedClose := ""
 	for _, match := range matches {
 		token := segment.Text[match[0]:match[1]]
@@ -372,25 +372,25 @@ func splitSegmentTextNodes(segment Segment) []textNodeSegment {
 			}
 			start = match[0]
 			contentStart = match[1]
-			open = token
 			expectedClose = "[[/KAGE_T" + index + "]]"
 			continue
 		}
 		if start >= 0 && token == expectedClose {
 			parts = append(parts, textNodeSegment{
 				request: Segment{ID: segment.ID, Text: segment.Text[contentStart:match[0]]},
-				open:    open,
+				open:    segment.Text[cursor:contentStart],
 				close:   token,
 			})
+			cursor = match[1]
 			start = -1
 			contentStart = -1
-			open = ""
 			expectedClose = ""
 		}
 	}
 	if start >= 0 || len(parts) < 2 {
 		return nil
 	}
+	parts[len(parts)-1].close += segment.Text[cursor:]
 	var joined strings.Builder
 	for _, part := range parts {
 		joined.WriteString(part.open)

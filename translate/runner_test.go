@@ -316,6 +316,40 @@ func TestRunSplitsMarkerInvalidSingletonIntoTextNodes(t *testing.T) {
 	}
 }
 
+func TestRunSplitsMarkerInvalidSingletonAroundProtectedNodes(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	out := filepath.Join(root, "out")
+	writeTestFile(t, filepath.Join(source, "page.html"),
+		`<!doctype html><html><body><main><p>The extension is <code>.cmake</code>, standard for files in <code>CMakeLists.txt</code></p></main></body></html>`)
+	provider := &markerSplitFallbackProvider{}
+	cfg := DefaultConfig(source)
+	cfg.OutDir = out
+	cfg.Workers = 1
+	cfg.BatchSize = 20
+
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Succeeded) != 1 || len(result.Report.Failed) != 0 {
+		t.Fatalf("unexpected result: %#v", result.Report)
+	}
+	if result.Report.APIRequests != 4 || provider.callCount() != 4 {
+		t.Fatalf("API requests = %d, provider calls = %d, want batch, singleton, and two text-node calls",
+			result.Report.APIRequests, provider.callCount())
+	}
+	data, err := os.ReadFile(filepath.Join(out, "page.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(data)
+	if !strings.Contains(page, "扩展名是 <code>.cmake</code>") ||
+		!strings.Contains(page, "文件的标准扩展名 <code>CMakeLists.txt</code>") {
+		t.Fatalf("protected-node fallback did not produce a complete translation: %s", page)
+	}
+}
+
 type fakeProvider struct {
 	mu        sync.Mutex
 	calls     int
@@ -420,6 +454,8 @@ func (provider *markerSplitFallbackProvider) Translate(_ context.Context, segmen
 	for _, segment := range segments {
 		text := strings.ReplaceAll(segment.Text, "How to use shell commands inside ", "如何在 ")
 		text = strings.ReplaceAll(text, "GDB", "GDB 中使用 shell 命令")
+		text = strings.ReplaceAll(text, "The extension is ", "扩展名是 ")
+		text = strings.ReplaceAll(text, ", standard for files in ", "，文件的标准扩展名 ")
 		if strings.Contains(segment.Text, "[[KAGE_T") {
 			text = strings.Replace(text, "[[/KAGE_T0]]", "", 1)
 		}
