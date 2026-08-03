@@ -465,6 +465,7 @@ git commit -m "feat: adapt translation batches after invalid responses"
 - Modify: `clone/cloner_test.go`
 - Modify: `clone/stats.go`
 - Modify: `cli/clone.go`
+- Create: `cli/clone_test.go`
 
 **Interfaces:**
 - Consumes: `diagnostics.Failure` and `diagnostics.Sink`.
@@ -564,7 +565,7 @@ Add a CLI/config test asserting `newCloneCmd` still maps to `PageModeBrowser`. R
 - [ ] **Step 8: Commit adaptive capture**
 
 ```powershell
-git add clone/fetch.go clone/fetch_test.go clone/config.go clone/cloner.go clone/cloner_test.go clone/stats.go cli/clone.go
+git add clone/fetch.go clone/fetch_test.go clone/config.go clone/cloner.go clone/cloner_test.go clone/stats.go cli/clone.go cli/clone_test.go
 git commit -m "feat: add adaptive HTTP-first site capture"
 ```
 
