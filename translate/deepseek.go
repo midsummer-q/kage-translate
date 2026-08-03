@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tamnd/kage/diagnostics"
 )
 
 const (
@@ -115,9 +117,10 @@ func (provider *deepSeekProvider) Translate(ctx context.Context, segments []Segm
 		return result, &ProviderError{Kind: ProviderErrorRequestValidation}
 	}
 
+	var retryAttempts []diagnostics.Attempt
 	for attempt := 1; attempt <= maxDeepSeekAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return result, err
+			return result, wrapProviderFailure(newProviderFailure(ProviderErrorTransient, "provider_request_canceled", "翻译请求已取消", err.Error(), 0, false, retryAttempts, nil), err)
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.endpoint, bytes.NewReader(body))
 		if err != nil {
@@ -130,45 +133,61 @@ func (provider *deepSeekProvider) Translate(ctx context.Context, segments []Segm
 		response, requestErr := provider.client.Do(request)
 		if requestErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return result, ctxErr
+				return result, wrapProviderFailure(newProviderFailure(ProviderErrorTransient, "provider_request_canceled", "翻译请求已取消", ctxErr.Error(), 0, false, retryAttempts, nil), ctxErr)
 			}
 			if isTimeout(requestErr) && attempt < maxDeepSeekAttempts {
+				retryAttempts = append(retryAttempts, diagnostics.Attempt{Action: "retry_wait", Outcome: "transport_timeout", Count: attempt})
 				if err := provider.waitBeforeRetry(ctx, attempt, ""); err != nil {
-					return result, err
+					return result, wrapProviderFailure(newProviderFailure(ProviderErrorTransient, "provider_request_canceled", "翻译请求已取消", err.Error(), 0, false, retryAttempts, nil), err)
 				}
 				continue
 			}
-			return result, &ProviderError{Kind: ProviderErrorTransient}
+			if isTimeout(requestErr) {
+				return result, newProviderFailure(ProviderErrorTransient, "provider_transport_timeout", "翻译服务请求超时", requestErr.Error(), 0, true, retryAttempts, nil)
+			}
+			return result, newProviderFailure(ProviderErrorTransient, "provider_transport_error", "翻译服务连接失败", requestErr.Error(), 0, true, retryAttempts, nil)
 		}
 
+		raw, readErr := readDeepSeekBody(response.Body)
+		_ = response.Body.Close()
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			translations, parseErr := parseDeepSeekResponse(response.Body, segments)
-			_ = response.Body.Close()
+			if readErr != nil {
+				return result, newResponseFailure(ResponseNotJSON, readErr.Error(), raw, "")
+			}
+			translations, parseErr := parseDeepSeekResponse(raw, segments)
 			if parseErr != nil {
-				return result, &ProviderError{Kind: ProviderErrorResponseValidation}
+				return result, parseErr
 			}
 			result.Translations = translations
 			return result, nil
 		}
 
 		retryAfter := response.Header.Get("Retry-After")
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxDeepSeekResponse+1))
-		_ = response.Body.Close()
+		if readErr != nil {
+			return result, newProviderFailure(ProviderErrorTransient, "provider_response_read_failed", "翻译服务响应读取失败", readErr.Error(), response.StatusCode, true, retryAttempts, raw)
+		}
+		if response.StatusCode == http.StatusPaymentRequired || indicatesQuotaExhausted(raw) {
+			return result, newProviderFailure(ProviderErrorRequestValidation, "provider_quota_exhausted", "翻译服务余额或配额已耗尽", "provider quota exhausted", response.StatusCode, false, retryAttempts, raw)
+		}
 		if isTransientStatus(response.StatusCode) {
 			if attempt < maxDeepSeekAttempts {
+				retryAttempts = append(retryAttempts, diagnostics.Attempt{Action: "retry_wait", Outcome: "http_status_retry", Count: attempt})
 				if err := provider.waitBeforeRetry(ctx, attempt, retryAfter); err != nil {
-					return result, err
+					return result, wrapProviderFailure(newProviderFailure(ProviderErrorTransient, "provider_request_canceled", "翻译请求已取消", err.Error(), response.StatusCode, false, retryAttempts, raw), err)
 				}
 				continue
 			}
-			return result, &ProviderError{Kind: ProviderErrorTransient}
+			return result, newProviderFailure(ProviderErrorTransient, "provider_http_transient", "翻译服务暂时不可用", fmt.Sprintf("HTTP status %d", response.StatusCode), response.StatusCode, true, retryAttempts, raw)
 		}
-		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-			return result, &ProviderError{Kind: ProviderErrorAuthentication}
+		if response.StatusCode == http.StatusUnauthorized {
+			return result, newProviderFailure(ProviderErrorAuthentication, "provider_authentication_failed", "翻译服务认证失败", "HTTP status 401", response.StatusCode, false, retryAttempts, raw)
 		}
-		return result, &ProviderError{Kind: ProviderErrorRequestValidation}
+		if response.StatusCode == http.StatusForbidden {
+			return result, newProviderFailure(ProviderErrorAuthentication, "provider_access_denied", "翻译服务拒绝访问", "HTTP status 403", response.StatusCode, false, retryAttempts, raw)
+		}
+		return result, newProviderFailure(ProviderErrorRequestValidation, "provider_request_rejected", "翻译服务拒绝请求", fmt.Sprintf("HTTP status %d", response.StatusCode), response.StatusCode, false, retryAttempts, raw)
 	}
-	return result, &ProviderError{Kind: ProviderErrorTransient}
+	return result, newProviderFailure(ProviderErrorTransient, "provider_http_transient", "翻译服务暂时不可用", "retry attempts exhausted", 0, true, retryAttempts, nil)
 }
 
 func (provider *deepSeekProvider) requestBody(segments []Segment, target string, glossary Glossary) ([]byte, error) {
@@ -211,59 +230,169 @@ func validateProviderInput(segments []Segment, target string) error {
 	return nil
 }
 
-func parseDeepSeekResponse(body io.Reader, requested []Segment) (map[string]string, error) {
+func readDeepSeekBody(body io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(body, maxDeepSeekResponse+1))
-	if err != nil || int64(len(data)) > maxDeepSeekResponse {
-		return nil, fmt.Errorf("invalid provider response")
+	if err != nil {
+		return data, err
 	}
+	if int64(len(data)) > maxDeepSeekResponse {
+		return data, fmt.Errorf("provider response exceeded %d bytes", maxDeepSeekResponse)
+	}
+	return data, nil
+}
+
+func parseDeepSeekResponse(data []byte, requested []Segment) (map[string]string, *ProviderError) {
 	var envelope struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content *string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(&envelope); err != nil {
-		return nil, err
+		return nil, responseDecodeFailure(err, data, "")
 	}
 	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF || len(envelope.Choices) != 1 || strings.TrimSpace(envelope.Choices[0].Message.Content) == "" {
-		return nil, fmt.Errorf("invalid provider response")
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, newResponseFailure(ResponseJSONSyntax, "unexpected additional JSON value", data, "")
 	}
+	if len(envelope.Choices) != 1 || envelope.Choices[0].Message.Content == nil || strings.TrimSpace(*envelope.Choices[0].Message.Content) == "" {
+		return nil, newResponseFailure(ResponseMissingField, "response envelope must contain one assistant message", data, "")
+	}
+	assistant := *envelope.Choices[0].Message.Content
 
 	var content struct {
-		Translations []struct {
-			ID   string `json:"id"`
-			Text string `json:"text"`
-		} `json:"translations"`
+		Translations *json.RawMessage `json:"translations"`
+		Error        json.RawMessage  `json:"error"`
 	}
-	contentDecoder := json.NewDecoder(strings.NewReader(envelope.Choices[0].Message.Content))
+	contentDecoder := json.NewDecoder(strings.NewReader(assistant))
 	contentDecoder.DisallowUnknownFields()
 	if err := contentDecoder.Decode(&content); err != nil {
-		return nil, err
+		return nil, responseDecodeFailure(err, data, assistant)
 	}
 	if err := contentDecoder.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("invalid provider response")
+		return nil, newResponseFailure(ResponseJSONSyntax, "unexpected additional JSON value", data, assistant)
+	}
+	if content.Translations == nil {
+		if len(content.Error) > 0 {
+			return nil, newResponseFailure(ResponseModelRefusal, "model returned an error object", data, assistant)
+		}
+		return nil, newResponseFailure(ResponseMissingField, "translations field is required", data, assistant)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(*content.Translations, &items); err != nil {
+		return nil, responseDecodeFailure(err, data, assistant)
 	}
 	expected := make(map[string]bool, len(requested))
 	for _, segment := range requested {
 		expected[segment.ID] = true
 	}
-	translations := make(map[string]string, len(content.Translations))
-	for _, translation := range content.Translations {
-		if !expected[translation.ID] || strings.TrimSpace(translation.Text) == "" {
-			return nil, fmt.Errorf("invalid provider response")
+	translations := make(map[string]string, len(items))
+	for _, rawItem := range items {
+		var translation struct {
+			ID   *string `json:"id"`
+			Text *string `json:"text"`
 		}
-		if _, duplicate := translations[translation.ID]; duplicate {
-			return nil, fmt.Errorf("invalid provider response")
+		itemDecoder := json.NewDecoder(bytes.NewReader(rawItem))
+		itemDecoder.DisallowUnknownFields()
+		if err := itemDecoder.Decode(&translation); err != nil {
+			return nil, responseDecodeFailure(err, data, assistant)
 		}
-		translations[translation.ID] = translation.Text
+		if translation.ID == nil || translation.Text == nil {
+			return nil, newResponseFailure(ResponseMissingField, "translation id and text are required", data, assistant)
+		}
+		if !expected[*translation.ID] {
+			return nil, newResponseFailure(ResponseUnknownDuplicateID, "translation id was not requested", data, assistant)
+		}
+		if _, duplicate := translations[*translation.ID]; duplicate {
+			return nil, newResponseFailure(ResponseUnknownDuplicateID, "translation id was duplicated", data, assistant)
+		}
+		if strings.TrimSpace(*translation.Text) == "" {
+			return nil, newResponseFailure(ResponseEmptyTranslation, "translation text was empty", data, assistant)
+		}
+		if !sameMarkers(requested, *translation.ID, *translation.Text) {
+			return nil, newResponseFailure(ResponseProtectedMarker, "translation changed protected markers", data, assistant)
+		}
+		translations[*translation.ID] = *translation.Text
 	}
 	if len(translations) != len(expected) {
-		return nil, fmt.Errorf("invalid provider response")
+		return nil, newResponseFailure(ResponseItemCountMismatch, "translation item count did not match request", data, assistant)
 	}
 	return translations, nil
+}
+
+func responseDecodeFailure(err error, raw []byte, assistant string) *ProviderError {
+	subcode := ResponseNotJSON
+	if strings.HasPrefix(strings.TrimSpace(assistant), "{") {
+		subcode = ResponseJSONSyntax
+	}
+	return newResponseFailure(subcode, err.Error(), raw, assistant)
+}
+
+func sameMarkers(requested []Segment, id, translated string) bool {
+	for _, segment := range requested {
+		if segment.ID != id {
+			continue
+		}
+		expected := anyMarkerPattern.FindAllString(segment.Text, -1)
+		actual := anyMarkerPattern.FindAllString(translated, -1)
+		if len(expected) != len(actual) {
+			return false
+		}
+		for index := range expected {
+			if expected[index] != actual[index] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func newResponseFailure(subcode, cause string, raw []byte, assistant string) *ProviderError {
+	return &ProviderError{
+		Kind: ProviderErrorResponseValidation,
+		Failure: diagnostics.Failure{
+			Stage:           diagnostics.StageValidate,
+			Code:            "model_response_format_invalid",
+			Subcode:         subcode,
+			Message:         "大模型返回的内容不符合翻译格式",
+			Cause:           diagnostics.Redact(cause),
+			ResponseLength:  len(assistant),
+			ResponsePreview: diagnostics.Preview(assistant, 500),
+			Retryable:       true,
+			Advice:          []string{"程序会自动缩小批次并重试失败内容"},
+			Internal:        &diagnostics.Internal{ResponseBody: diagnostics.Redact(string(raw))},
+		},
+	}
+}
+
+func newProviderFailure(kind ProviderErrorKind, code, message, cause string, status int, retryable bool, attempts []diagnostics.Attempt, raw []byte) *ProviderError {
+	return &ProviderError{
+		Kind: kind,
+		Failure: diagnostics.Failure{
+			Stage:           diagnostics.StageTranslate,
+			Code:            code,
+			Message:         message,
+			Cause:           diagnostics.Redact(cause),
+			HTTPStatus:      status,
+			ResponseLength:  len(raw),
+			ResponsePreview: diagnostics.Preview(string(raw), 500),
+			Retryable:       retryable,
+			Attempts:        append([]diagnostics.Attempt(nil), attempts...),
+			Internal:        &diagnostics.Internal{ResponseBody: diagnostics.Redact(string(raw))},
+		},
+	}
+}
+
+func wrapProviderFailure(providerErr *ProviderError, cause error) error {
+	return fmt.Errorf("%w: %w", providerErr, cause)
+}
+
+func indicatesQuotaExhausted(raw []byte) bool {
+	value := strings.ToLower(string(raw))
+	return strings.Contains(value, "insufficient balance") || strings.Contains(value, "insufficient_balance") || strings.Contains(value, "quota exhausted")
 }
 
 func (provider *deepSeekProvider) waitBeforeRetry(ctx context.Context, attempt int, retryAfter string) error {

@@ -87,22 +87,22 @@ func TestDeepSeekRequestAndResponse(t *testing.T) {
 	}
 }
 
-func TestDeepSeekRejectsInvalidResponses(t *testing.T) {
-	tests := []struct {
-		name    string
-		content string
+func TestDeepSeekClassifiesInvalidResponses(t *testing.T) {
+	cases := []struct {
+		name, assistant, subcode string
 	}{
-		{name: "malformed", content: `not json`},
-		{name: "missing", content: `{"translations":[{"id":"seg-000001","text":"one"}]}`},
-		{name: "duplicate", content: `{"translations":[{"id":"seg-000001","text":"one"},{"id":"seg-000001","text":"two"}]}`},
-		{name: "unknown", content: `{"translations":[{"id":"seg-000001","text":"one"},{"id":"seg-999999","text":"two"}]}`},
-		{name: "empty", content: `{"translations":[{"id":"seg-000001","text":"one"},{"id":"seg-000002","text":" "}]}`},
-		{name: "unknown field", content: `{"translations":[{"id":"seg-000001","text":"one"},{"id":"seg-000002","text":"two"}],"extra":true}`},
+		{"plain text", "I cannot return JSON", ResponseNotJSON},
+		{"truncated", `{"translations":[`, ResponseJSONSyntax},
+		{"missing field", `{"translations":[{"id":"seg-000001"}]}`, ResponseMissingField},
+		{"wrong count", `{"translations":[]}`, ResponseItemCountMismatch},
+		{"duplicate id", `{"translations":[{"id":"seg-000001","text":"甲"},{"id":"seg-000001","text":"乙"}]}`, ResponseUnknownDuplicateID},
+		{"empty", `{"translations":[{"id":"seg-000001","text":""}]}`, ResponseEmptyTranslation},
+		{"refusal", `{"error":"I cannot translate this request"}`, ResponseModelRefusal},
 	}
-	segments := []Segment{{ID: "seg-000001", Text: "one"}, {ID: "seg-000002", Text: "two"}}
-	for _, test := range tests {
+	segments := []Segment{{ID: "seg-000001", Text: "one"}}
+	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			server := deepSeekResponseServer(test.content)
+			server := deepSeekResponseServer(test.assistant)
 			defer server.Close()
 			provider := mustDeepSeekProvider(t, DeepSeekOptions{
 				APIKey: "sk-response-sentinel", Endpoint: server.URL, Client: server.Client(),
@@ -112,8 +112,12 @@ func TestDeepSeekRejectsInvalidResponses(t *testing.T) {
 			if err == nil {
 				t.Fatalf("invalid response was accepted: %#v", result)
 			}
-			assertProviderError(t, err, ProviderErrorResponseValidation)
-			if result.APIRequests != 1 || strings.Contains(err.Error(), test.content) || strings.Contains(err.Error(), "sk-response-sentinel") {
+			providerError := assertProviderError(t, err, ProviderErrorResponseValidation)
+			failure := providerError.Diagnostic()
+			if failure.Subcode != test.subcode {
+				t.Fatalf("subcode = %q, want %q", failure.Subcode, test.subcode)
+			}
+			if result.APIRequests != 1 || strings.Contains(err.Error(), test.assistant) || strings.Contains(err.Error(), "sk-response-sentinel") {
 				t.Fatalf("unsafe error/result: result %#v, err %q", result, err)
 			}
 		})
@@ -192,6 +196,78 @@ func TestDeepSeekDoesNotRetryPermanentErrorsOrLeakSecrets(t *testing.T) {
 	}
 }
 
+func TestDeepSeekDiagnosesHTTPFailuresAndRetries(t *testing.T) {
+	const sentinel = "sk-status-sentinel"
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		kind      ProviderErrorKind
+		code      string
+		retryable bool
+		requests  int
+		waits     int
+	}{
+		{"unauthorized", http.StatusUnauthorized, "authorization rejected " + sentinel, ProviderErrorAuthentication, "provider_authentication_failed", false, 1, 0},
+		{"forbidden", http.StatusForbidden, "access rejected " + sentinel, ProviderErrorAuthentication, "provider_access_denied", false, 1, 0},
+		{"payment required", http.StatusPaymentRequired, "balance exhausted " + sentinel, ProviderErrorRequestValidation, "provider_quota_exhausted", false, 1, 0},
+		{"rate limited", http.StatusTooManyRequests, "temporary limit " + sentinel, ProviderErrorTransient, "provider_http_transient", true, 4, 3},
+		{"server error", http.StatusInternalServerError, "temporary failure " + sentinel, ProviderErrorTransient, "provider_http_transient", true, 4, 3},
+		{"insufficient balance response", http.StatusBadRequest, `{"error":{"message":"insufficient balance"}}`, ProviderErrorRequestValidation, "provider_quota_exhausted", false, 1, 0},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			var requests int
+			var delays []time.Duration
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests++
+				if test.status == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "0")
+				}
+				w.WriteHeader(test.status)
+				_, _ = fmt.Fprint(w, test.body)
+			}))
+			defer server.Close()
+			provider := mustDeepSeekProvider(t, DeepSeekOptions{
+				APIKey: sentinel, Endpoint: server.URL, Client: server.Client(), Jitter: identityDelay,
+				Sleep: func(_ context.Context, delay time.Duration) error { delays = append(delays, delay); return nil },
+			})
+			result, err := provider.Translate(context.Background(), []Segment{{ID: "seg-000001", Text: "source"}}, "zh-CN", Glossary{})
+			providerError := assertProviderError(t, err, test.kind)
+			failure := providerError.Diagnostic()
+			if failure.HTTPStatus != test.status || failure.Code != test.code || failure.Retryable != test.retryable {
+				t.Fatalf("diagnostic = %#v", failure)
+			}
+			if requests != test.requests || result.APIRequests != test.requests || len(delays) != test.waits || len(failure.Attempts) != test.waits {
+				t.Fatalf("requests=%d result=%#v delays=%v failure=%#v", requests, result, delays, failure)
+			}
+			if test.status == http.StatusTooManyRequests && len(delays) > 0 && delays[0] != 0 {
+				t.Fatalf("Retry-After was not honored: %v", delays)
+			}
+			assertNoSentinel(t, sentinel, err, failure)
+		})
+	}
+}
+
+func TestDeepSeekDiagnosesTransportTimeout(t *testing.T) {
+	const sentinel = "sk-timeout-diagnostic-sentinel"
+	var attempts int
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, timeoutTestError{}
+	})}
+	provider := mustDeepSeekProvider(t, DeepSeekOptions{
+		APIKey: sentinel, Endpoint: "https://example.invalid", Client: client, Sleep: noSleep, Jitter: identityDelay,
+	})
+	result, err := provider.Translate(context.Background(), []Segment{{ID: "seg-000001", Text: "source"}}, "zh-CN", Glossary{})
+	providerError := assertProviderError(t, err, ProviderErrorTransient)
+	failure := providerError.Diagnostic()
+	if failure.HTTPStatus != 0 || failure.Code != "provider_transport_timeout" || !failure.Retryable || attempts != 4 || result.APIRequests != 4 || len(failure.Attempts) != 3 {
+		t.Fatalf("attempts=%d result=%#v diagnostic=%#v", attempts, result, failure)
+	}
+	assertNoSentinel(t, sentinel, err, failure)
+}
+
 func TestDeepSeekExhaustsTimeoutAndTransientRetries(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		var attempts int
@@ -232,6 +308,7 @@ func TestDeepSeekExhaustsTimeoutAndTransientRetries(t *testing.T) {
 }
 
 func TestDeepSeekCancellationStopsDuringBackoff(t *testing.T) {
+	const sentinel = "sk-cancel-sentinel"
 	var attempts int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		attempts++
@@ -240,7 +317,7 @@ func TestDeepSeekCancellationStopsDuringBackoff(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	provider := mustDeepSeekProvider(t, DeepSeekOptions{
-		APIKey: "sk-cancel-sentinel", Endpoint: server.URL, Client: server.Client(), Jitter: identityDelay,
+		APIKey: sentinel, Endpoint: server.URL, Client: server.Client(), Jitter: identityDelay,
 		Sleep: func(ctx context.Context, _ time.Duration) error {
 			cancel()
 			return ctx.Err()
@@ -250,6 +327,12 @@ func TestDeepSeekCancellationStopsDuringBackoff(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || attempts != 1 || result.APIRequests != 1 {
 		t.Fatalf("attempts=%d result=%#v err=%v", attempts, result, err)
 	}
+	providerError := assertProviderError(t, err, ProviderErrorTransient)
+	failure := providerError.Diagnostic()
+	if failure.Code != "provider_request_canceled" || failure.Retryable || len(failure.Attempts) != 1 {
+		t.Fatalf("diagnostic = %#v", failure)
+	}
+	assertNoSentinel(t, sentinel, err, failure)
 }
 
 func TestDeepSeekRejectsInvalidOptionsWithoutLeakingKey(t *testing.T) {
@@ -292,11 +375,19 @@ func mustDeepSeekProvider(t *testing.T, options DeepSeekOptions) Provider {
 	return provider
 }
 
-func assertProviderError(t *testing.T, err error, kind ProviderErrorKind) {
+func assertProviderError(t *testing.T, err error, kind ProviderErrorKind) *ProviderError {
 	t.Helper()
 	var providerError *ProviderError
 	if !errors.As(err, &providerError) || providerError.Kind != kind {
 		t.Fatalf("error %v is not provider kind %q", err, kind)
+	}
+	return providerError
+}
+
+func assertNoSentinel(t *testing.T, sentinel string, err error, failure any) {
+	t.Helper()
+	if strings.Contains(fmt.Sprintf("%v %#v", err, failure), sentinel) {
+		t.Fatalf("provider error leaked sentinel %q: err=%v failure=%#v", sentinel, err, failure)
 	}
 }
 
