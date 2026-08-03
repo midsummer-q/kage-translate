@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - Work in `C:\Users\17761\Desktop\learncpp\.worktrees\kage-translation-cli` on branch `codex/kage-translation-cli`.
-- Use the workspace-local Go executable at `C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\bin\go.exe`; do not require a machine-wide Go installation.
+- Use the workspace-local Go executable at `C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\go\bin\go.exe`; do not require a machine-wide Go installation.
 - Keep `clone`, `translate`, `serve`, and `pack` command semantics compatible.
 - `kage clone` keeps its current browser-render default; HTTP-first adaptive capture is enabled only by `translate-site` unless a future explicit option requests it.
 - Respect robots-disallowed paths. Never use browser fallback to bypass login, CAPTCHA, paywalls, or access controls.
@@ -133,7 +133,7 @@ func TestPreviewNormalizesControlsAndBoundsRunes(t *testing.T) {
 - [ ] **Step 2: Run the focused tests and verify they fail**
 
 ```powershell
-$go = 'C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\bin\go.exe'
+$go = 'C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\go\bin\go.exe'
 & $go test ./diagnostics -run 'Test(Redact|Preview)' -v
 ```
 
@@ -1019,7 +1019,7 @@ git commit -m "docs: explain adaptive site translation"
 - [ ] **Step 1: Format changed Go packages**
 
 ```powershell
-$go = 'C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\bin\go.exe'
+$go = 'C:\Users\17761\Desktop\learncpp\.tools\go1.26.5\go\bin\go.exe'
 & $go fmt ./diagnostics ./clone ./translate ./siteflow ./cli
 ```
 
