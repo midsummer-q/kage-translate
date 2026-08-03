@@ -156,7 +156,7 @@ func TestTranslateCommandPersistsDeepSeekFailureWithoutTerminalLeak(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		public, err := os.ReadFile(recorded.PublicReportPath)
+		public, err := os.ReadFile(filepath.Join(cfg.OutDir, filepath.FromSlash(recorded.PublicReportPath)))
 		if err != nil {
 			t.Fatal(err)
 		}

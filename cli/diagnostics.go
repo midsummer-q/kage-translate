@@ -32,7 +32,12 @@ func renderFailure(w io.Writer, failure diagnostics.Failure) {
 		}
 	}
 	if failure.Cause != "" || failure.Message != "" {
-		fmt.Fprint(w, "\n  详情：已记录")
+		if value := safeTerminalDetail(failure.Message); value != "" {
+			fmt.Fprintf(w, "\n  信息：%s", value)
+		}
+		if value := safeTerminalDetail(failure.Cause); value != "" {
+			fmt.Fprintf(w, "\n  原因：%s", value)
+		}
 	}
 	if failure.HTTPStatus > 0 {
 		fmt.Fprintf(w, "\n  HTTP 状态：%d", failure.HTTPStatus)
@@ -41,18 +46,44 @@ func renderFailure(w io.Writer, failure diagnostics.Failure) {
 		fmt.Fprintf(w, "\n  响应长度：%d", failure.ResponseLength)
 	}
 	if failure.ResponsePreview != "" {
-		fmt.Fprint(w, "\n  响应预览：已省略")
+		fmt.Fprintf(w, "\n  响应预览：已安全摘要（%d 字符）", len([]rune(diagnostics.Redact(failure.ResponsePreview))))
 	}
 	if len(failure.Attempts) > 0 {
-		fmt.Fprintf(w, "\n  已执行重试：%d 次", len(failure.Attempts))
+		fmt.Fprint(w, "\n  尝试：")
+		for _, attempt := range failure.Attempts {
+			action, outcome := safeCode(attempt.Action), safeCode(attempt.Outcome)
+			if action == "" || outcome == "" {
+				continue
+			}
+			fmt.Fprintf(w, " %s=%s(%d)", action, outcome, attempt.Count)
+		}
 	}
-	if hasRetryFailedAdvice(failure.Advice) {
-		fmt.Fprint(w, "\n  建议：可使用 --retry-failed")
+	fmt.Fprint(w, "\n  影响：该页面未发布；其他成功页面保持可用")
+	if advice := safeAdvice(failure.Advice); len(advice) > 0 {
+		fmt.Fprintf(w, "\n  建议：%s", strings.Join(advice, "；"))
 	}
 	if value := safePublicReportPath(failure.PublicReportPath); value != "" {
 		fmt.Fprintf(w, "\n  公开报告：%s", value)
 	}
 	fmt.Fprintln(w)
+}
+
+func safeTerminalDetail(value string) string {
+	value = diagnostics.Redact(value)
+	if value == "" || hasPrivateComponent(value) || strings.Contains(value, "../") || strings.HasPrefix(value, "/") || strings.Contains(value, `:\\`) || strings.Contains(strings.ToLower(value), "raw body") {
+		return ""
+	}
+	return boundedTerminalText(value)
+}
+
+func safeAdvice(values []string) []string {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if safe := safeTerminalDetail(value); safe != "" {
+			result = append(result, safe)
+		}
+	}
+	return result
 }
 
 func renderSiteEvent(w io.Writer, event siteflow.Event) {

@@ -2,6 +2,7 @@ package siteflow
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ type Summary struct {
 	SchemaVersion int                   `json:"schema_version"`
 	RunID         string                `json:"run_id"`
 	URL           string                `json:"url"`
-	OutDir        string                `json:"out_dir"`
+	Overrides     []string              `json:"overrides,omitempty"`
 	Clone         CloneSummary          `json:"clone"`
 	Translation   translate.Report      `json:"translation"`
 	Failures      []diagnostics.Failure `json:"failures,omitempty"`
@@ -65,11 +66,25 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	if err != nil {
 		return Summary{}, err
 	}
-	summary := Summary{SchemaVersion: 1, RunID: diagnostics.Redact(cfg.RunID), URL: diagnostics.Redact(cfg.URL), OutDir: layout.PublicRoot}
+	cfg.RunID = workflowRunID(cfg.RunID)
+	summary := Summary{SchemaVersion: 2, RunID: cfg.RunID, URL: diagnostics.Redact(cfg.URL), Overrides: overrideNames(cfg.Overrides)}
 	if err := EnsureLayout(layout); err != nil {
 		return summary, err
 	}
 	store := &diagnostics.Store{PublicRoot: layout.ReportErrorsRoot, InternalRoot: layout.DiagnosticsRoot}
+	if cfg.RetryFailed {
+		previous, exists, loadErr := translate.LoadReport(layout.TranslatedRoot)
+		if loadErr != nil {
+			return summary, fmt.Errorf("retry-failed requires a valid prior translation report: %w", loadErr)
+		}
+		if !exists {
+			return summary, errors.New("retry-failed requires a prior translation report")
+		}
+		if len(previous.Failed) == 0 {
+			summary.Translation = previous
+			return finishRun(layout, summary, emit)
+		}
+	}
 	seed, err := urlx.ParseSeed(cfg.URL)
 	if err != nil {
 		return summary, err
@@ -416,19 +431,72 @@ func publicSummaryFailure(failure diagnostics.Failure) diagnostics.Failure {
 	failure.Cause = diagnostics.Redact(failure.Cause)
 	failure.ResponsePreview = diagnostics.Preview(failure.ResponsePreview, 1024)
 	failure.Internal = nil
-	failure.PublicReportPath = ""
+	failure.PublicReportPath = publicReportReference(failure.PublicReportPath)
 	failure.DiagnosticPath = ""
 	return failure
 }
 
 func saveSummary(path string, summary Summary) error {
-	summary.SchemaVersion = 1
+	summary.SchemaVersion = 2
 	summary.Failures = append([]diagnostics.Failure(nil), summary.Failures...)
 	encoded, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
 		return err
 	}
 	return atomicWrite(path, append(encoded, '\n'))
+}
+
+func publicReportReference(value string) string {
+	value = filepath.ToSlash(strings.TrimSpace(value))
+	if !strings.HasPrefix(value, "reports/errors/") || strings.Contains(value, "\\") || strings.Contains(value, "/../") || strings.Contains(value, ".kage") {
+		return ""
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) < 3 || parts[len(parts)-1] == "" {
+		return ""
+	}
+	return value
+}
+
+func workflowRunID(value string) string {
+	value = strings.TrimSpace(value)
+	if validRunID(value) {
+		return value
+	}
+	var bytes [12]byte
+	if _, err := rand.Read(bytes[:]); err == nil {
+		return fmt.Sprintf("run-%x", bytes)
+	}
+	return fmt.Sprintf("run-%x", time.Now().UnixNano())
+}
+
+func validRunID(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, char := range value {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-' || char == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func overrideNames(overrides Overrides) []string {
+	names := make([]string, 0, 7)
+	for _, item := range []struct {
+		name string
+		set  bool
+	}{
+		{"batch-size", overrides.BatchSizeSet}, {"browser-pages", overrides.BrowserPagesSet}, {"crawl-delay", overrides.CrawlDelaySet},
+		{"max-pages", overrides.MaxPagesSet}, {"scope-prefix", overrides.ScopePrefixSet}, {"selector", overrides.SelectorSet}, {"workers", overrides.WorkersSet},
+	} {
+		if item.set {
+			names = append(names, item.name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 func loadWorkflowMarker(path, wantURL string) (workflowMarker, bool) {

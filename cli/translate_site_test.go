@@ -65,8 +65,8 @@ func TestTranslateSiteCommandMapsResultsAndKeepsSecretPrivate(t *testing.T) {
 		err    error
 		code   int
 	}{
-		{"success", siteflow.Summary{OutDir: "public", Translation: translate.Report{Selected: []string{"a"}, Succeeded: []string{"a"}}}, nil, 0},
-		{"partial", siteflow.Summary{OutDir: "public", Translation: translate.Report{Selected: []string{"a"}, Failed: []string{"a"}}}, nil, 2},
+		{"success", siteflow.Summary{Translation: translate.Report{Selected: []string{"a"}, Succeeded: []string{"a"}}}, nil, 0},
+		{"partial", siteflow.Summary{Translation: translate.Report{Selected: []string{"a"}, Failed: []string{"a"}}}, nil, 2},
 		{"fatal", siteflow.Summary{}, errors.New(secret + ` C:\private\.kage\run.json PRIVATE_RUNNER_BODY`), 1},
 		{"cancelled", siteflow.Summary{Cancelled: true}, context.Canceled, 130},
 	}

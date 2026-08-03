@@ -344,9 +344,9 @@ func assertPublicSummarySchema(t *testing.T, data []byte) {
 	if err := json.Unmarshal(data, &value); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{"schema_version": true, "run_id": true, "url": true, "out_dir": true, "clone": true, "translation": true, "cancelled": true}
+	want := map[string]bool{"schema_version": true, "run_id": true, "url": true, "clone": true, "translation": true, "cancelled": true}
 	for key := range value {
-		if !want[key] && key != "failures" {
+		if !want[key] && key != "failures" && key != "overrides" {
 			t.Fatalf("unexpected summary key %q", key)
 		}
 	}
@@ -483,6 +483,51 @@ func TestRunRetryFailedTranslatesOnlyPreviouslyFailedPath(t *testing.T) {
 		if !strings.Contains(text, "BAD") {
 			t.Fatalf("non-failed page reached provider: %q", text)
 		}
+	}
+}
+
+func TestRunRetryFailedWithoutPriorReportStopsBeforeProviderWork(t *testing.T) {
+	cfg := DefaultConfig("https://example.test/", filepath.Join(t.TempDir(), "fresh"))
+	cfg.RetryFailed = true
+	provider := &workflowProvider{}
+	summary, err := Run(context.Background(), cfg, provider, nil)
+	if err == nil || !strings.Contains(err.Error(), "requires a prior translation report") {
+		t.Fatalf("summary=%+v err=%v", summary, err)
+	}
+	if provider.calls != 0 {
+		t.Fatalf("provider calls=%d, want 0", provider.calls)
+	}
+}
+
+func TestRunRetryFailedWithCorruptReportStopsBeforeProviderWork(t *testing.T) {
+	cfg := DefaultConfig("https://example.test/", filepath.Join(t.TempDir(), "corrupt"))
+	cfg.RetryFailed = true
+	layout, err := ResolveLayout(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(layout.TranslatedRoot, "_kage", "translate"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layout.TranslatedRoot, "_kage", "translate", "report.json"), []byte(`{not json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider := &workflowProvider{}
+	_, err = Run(context.Background(), cfg, provider, nil)
+	if err == nil || !strings.Contains(err.Error(), "requires a valid prior translation report") || provider.calls != 0 {
+		t.Fatalf("err=%v calls=%d", err, provider.calls)
+	}
+}
+
+func TestWorkflowSummaryUsesGeneratedRunIDAndOverrideNames(t *testing.T) {
+	cfg := DefaultConfig("https://example.test/", filepath.Join(t.TempDir(), "summary"))
+	cfg.Overrides.WorkersSet, cfg.Overrides.Workers = true, 2
+	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, `#private-selector`
+	if id := workflowRunID(""); !validRunID(id) || id == "" {
+		t.Fatalf("generated run id=%q", id)
+	}
+	if got := overrideNames(cfg.Overrides); strings.Join(got, ",") != "selector,workers" {
+		t.Fatalf("override names=%v", got)
 	}
 }
 

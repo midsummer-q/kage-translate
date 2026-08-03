@@ -170,7 +170,11 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 		matches := visibleElements(doc, rulePredicate(cfg.ProfileRule))
 		if len(matches) == 1 {
 			visible, links, _, _ := contentStats(matches[0])
-			return matches, ScopeDecision{Strategy: "profile", Rule: cfg.ProfileRule, Candidates: []CandidateDecision{{Rule: cfg.ProfileRule, Accepted: true, Reason: "unique visible profile match", VisibleChars: visible, LinkChars: links}}}, nil
+			candidate := contentCandidate(cfg.ProfileRule, visible, links, "profile")
+			if candidate.Accepted {
+				return matches, ScopeDecision{Strategy: "profile", Rule: cfg.ProfileRule, Candidates: []CandidateDecision{candidate}}, nil
+			}
+			profileCandidates = append(profileCandidates, candidate)
 		}
 		if len(matches) == 0 {
 			profileCandidates = append(profileCandidates, CandidateDecision{Rule: cfg.ProfileRule, Reason: "profile rule has no visible match"})
@@ -187,8 +191,11 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 		matches := visibleElements(doc, rulePredicate(rule))
 		if len(matches) == 1 {
 			visible, links, _, _ := contentStats(matches[0])
-			semanticCandidates = append(semanticCandidates, CandidateDecision{Rule: rule, Accepted: true, Reason: "unique visible semantic match", VisibleChars: visible, LinkChars: links})
-			return matches, ScopeDecision{Strategy: "semantic", Rule: rule, Candidates: semanticCandidates}, nil
+			candidate := contentCandidate(rule, visible, links, "semantic")
+			semanticCandidates = append(semanticCandidates, candidate)
+			if candidate.Accepted {
+				return matches, ScopeDecision{Strategy: "semantic", Rule: rule, Candidates: semanticCandidates}, nil
+			}
 		}
 		if len(matches) > 1 {
 			for _, match := range matches {
@@ -200,6 +207,26 @@ func FindContentRootsDetailed(doc *html.Node, cfg Config) ([]*html.Node, ScopeDe
 	roots, heuristicDecision, err := heuristicContentRootDetailed(doc)
 	heuristicDecision.Candidates = append(semanticCandidates, heuristicDecision.Candidates...)
 	return roots, heuristicDecision, err
+}
+
+// contentCandidate applies the same minimum visible-content and link-ratio
+// gate to explicit semantic/profile roots as to heuristic roots.
+func contentCandidate(rule ContentRule, visible, links int, source string) CandidateDecision {
+	candidate := CandidateDecision{Rule: rule, VisibleChars: visible, LinkChars: links}
+	// Semantic and profiled roots already express a high-confidence author
+	// intent; require actual visible text, while keeping the stricter 80-rune
+	// threshold for unlabelled heuristic candidates.
+	if visible == 0 {
+		candidate.Reason = "too little visible content"
+		return candidate
+	}
+	if visible-2*links <= 0 {
+		candidate.Reason = "link-dominated visible content"
+		return candidate
+	}
+	candidate.Accepted = true
+	candidate.Reason = "unique visible " + source + " match"
+	return candidate
 }
 
 func ruleSupported(rule ContentRule) bool {

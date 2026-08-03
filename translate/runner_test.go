@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -500,7 +501,7 @@ func TestRunSplitsFormatInvalidBatchesUntilOnlyBadNodeFails(t *testing.T) {
 	if len(result.Report.Failed) != 1 {
 		t.Fatalf("%+v", result.Report)
 	}
-	if !slices.Equal(provider.batchSizes, []int{3, 1, 2, 1, 1}) {
+	if !slices.Equal(provider.batchSizes, []int{3, 3, 3, 1, 2, 2, 2, 1, 1, 1, 1}) {
 		t.Fatalf("batch sizes = %v", provider.batchSizes)
 	}
 	detail := result.Report.Failures[0].Detail
@@ -512,6 +513,51 @@ func TestRunSplitsFormatInvalidBatchesUntilOnlyBadNodeFails(t *testing.T) {
 	}
 	if !containsProgressStage(progress, "batch_shrinking") {
 		t.Fatalf("missing real split progress: %+v", progress)
+	}
+}
+
+func TestRunRetriesDeepSeekShapedFormatErrorBeforeSplitting(t *testing.T) {
+	cfg := fixtureConfig(t, `<main><p>ONE</p><p>TWO</p><p>THREE</p></main>`)
+	cfg.BatchSize, cfg.Workers = 3, 1
+	provider := &sameBatchRecoveryProvider{}
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil || len(result.Report.Failed) != 0 || result.Report.APIRequests != 2 {
+		t.Fatalf("result=%+v err=%v", result.Report, err)
+	}
+	if got := provider.sizes(); !slices.Equal(got, []int{3, 3}) {
+		t.Fatalf("same-batch recovery sizes=%v", got)
+	}
+	second, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil || second.Report.APIRequests != 0 || len(provider.sizes()) != 2 {
+		t.Fatalf("second=%+v calls=%v err=%v", second.Report, provider.sizes(), err)
+	}
+}
+
+func TestRunSerializesConcurrentWorkerProgress(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.html", "b.html", "c.html"} {
+		writeTestFile(t, filepath.Join(root, "source", name), `<html><body><main><p>FIRST worker prose has sufficient meaningful words to translate.</p><p>SECOND worker prose has sufficient meaningful words to translate.</p></main></body></html>`)
+	}
+	cfg := DefaultConfig(filepath.Join(root, "source"))
+	cfg.OutDir, cfg.Workers, cfg.BatchSize = filepath.Join(root, "out"), 3, 2
+	var callback sync.Mutex
+	var concurrent atomic.Bool
+	var shrinks atomic.Int32
+	collector := func(event Event) {
+		if !callback.TryLock() {
+			concurrent.Store(true)
+			return
+		}
+		defer callback.Unlock()
+		if event.Stage == "batch_shrinking" {
+			shrinks.Add(1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cfg.Progress = collector
+	result, err := Run(context.Background(), cfg, concurrentShrinkProvider{}, collector)
+	if err != nil || len(result.Report.Failed) != 0 || concurrent.Load() || shrinks.Load() == 0 {
+		t.Fatalf("result=%+v err=%v concurrent=%v shrinks=%d", result.Report, err, concurrent.Load(), shrinks.Load())
 	}
 }
 
@@ -539,6 +585,16 @@ func TestRunReportsProtectedMarkerMismatchAfterFallback(t *testing.T) {
 	}
 	if provider.callCount() < 3 {
 		t.Fatalf("provider calls = %d, want singleton retry and text-node fallback", provider.callCount())
+	}
+}
+
+func TestRunFallsBackAfterProtectedMarkerProviderErrorRetries(t *testing.T) {
+	cfg := fixtureConfig(t, `<main><p>Use <code>cmake</code> carefully.</p></main>`)
+	cfg.Workers = 1
+	provider := &protectedMarkerProvider{}
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil || len(result.Report.Failed) != 0 || provider.callCount() <= maxFormatRecoverySameBatchTry {
+		t.Fatalf("result=%+v calls=%d err=%v", result.Report, provider.callCount(), err)
 	}
 }
 
@@ -580,7 +636,7 @@ func TestRunReportsPublicDiagnosticPathWithoutInternalData(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail := result.Report.Failures[0].Detail
-	if detail.PublicReportPath != "public/report.json" || detail.DiagnosticPath != "" || detail.Internal != nil {
+	if detail.PublicReportPath != "reports/errors/report.json" || detail.DiagnosticPath != "" || detail.Internal != nil {
 		t.Fatalf("diagnostic paths = %+v", detail)
 	}
 	data, readErr := os.ReadFile(metadataPath(cfg.OutDir, "report.json"))
@@ -608,7 +664,7 @@ func (failingSink) Record(diagnostics.Failure) (diagnostics.Failure, error) {
 type diagnosticPathSink struct{}
 
 func (diagnosticPathSink) Record(failure diagnostics.Failure) (diagnostics.Failure, error) {
-	failure.PublicReportPath = "public/report.json"
+	failure.PublicReportPath = "reports/errors/report.json"
 	failure.DiagnosticPath = "internal/report.json"
 	failure.Internal = &diagnostics.Internal{ResponseBody: "internal payload"}
 	return failure, nil
@@ -634,7 +690,7 @@ func (*sinkFailureProvider) Translate(_ context.Context, segments []Segment, _ s
 
 func (sink *recordingSink) Record(failure diagnostics.Failure) (diagnostics.Failure, error) {
 	sink.failures = append(sink.failures, failure)
-	failure.PublicReportPath = "public/report.json"
+	failure.PublicReportPath = "reports/errors/report.json"
 	failure.DiagnosticPath = "internal/report.json"
 	return failure, nil
 }
@@ -642,6 +698,41 @@ func (sink *recordingSink) Record(failure diagnostics.Failure) (diagnostics.Fail
 type formatFailingProvider struct {
 	failText   string
 	batchSizes []int
+}
+
+type sameBatchRecoveryProvider struct {
+	mu         sync.Mutex
+	batchSizes []int
+}
+
+func (provider *sameBatchRecoveryProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.mu.Lock()
+	provider.batchSizes = append(provider.batchSizes, len(segments))
+	call := len(provider.batchSizes)
+	provider.mu.Unlock()
+	if call == 1 {
+		return BatchResult{APIRequests: 1}, &ProviderError{Kind: ProviderErrorResponseValidation, Failure: diagnostics.Failure{Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Subcode: ResponseNotJSON}}
+	}
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = segment.Text
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+func (provider *sameBatchRecoveryProvider) sizes() []int {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	return append([]int(nil), provider.batchSizes...)
+}
+
+type concurrentShrinkProvider struct{}
+
+func (concurrentShrinkProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	if len(segments) > 1 {
+		return BatchResult{APIRequests: 1}, &ProviderError{Kind: ProviderErrorResponseValidation, Failure: diagnostics.Failure{Subcode: ResponseNotJSON}}
+	}
+	return BatchResult{Translations: map[string]string{segments[0].ID: segments[0].Text}, APIRequests: 1}, nil
 }
 
 func (provider *formatFailingProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
@@ -678,6 +769,22 @@ func (provider *alwaysMarkerMismatchProvider) Translate(_ context.Context, segme
 }
 
 func (provider *alwaysMarkerMismatchProvider) callCount() int { return provider.calls }
+
+type protectedMarkerProvider struct{ calls int }
+
+func (provider *protectedMarkerProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.calls++
+	if provider.calls <= maxFormatRecoverySameBatchTry {
+		return BatchResult{APIRequests: 1}, &ProviderError{Kind: ProviderErrorResponseValidation, Failure: diagnostics.Failure{Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Subcode: ResponseProtectedMarker}}
+	}
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = segment.Text
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+func (provider *protectedMarkerProvider) callCount() int { return provider.calls }
 
 func (provider *fakeProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
 	provider.mu.Lock()

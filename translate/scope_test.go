@@ -83,6 +83,28 @@ func TestFindContentRootsUsesVisibleRoleMain(t *testing.T) {
 	}
 }
 
+func TestFindContentRootsRejectsLinkDominatedSemanticRootForProseFallback(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><main>`+strings.Repeat(`<a href="/next">Navigation item </a>`, 12)+`</main><section id="prose"><h1>Guide</h1><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain})
+	if err != nil || len(roots) != 1 || attrValue(roots[0], "id") != "prose" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if len(decision.Candidates) == 0 || decision.Candidates[0].Rule.Kind != "main" || decision.Candidates[0].Accepted || decision.Candidates[0].Reason != "link-dominated visible content" {
+		t.Fatalf("main candidate evidence=%+v", decision.Candidates)
+	}
+}
+
+func TestFindContentRootsRejectsEmptyProfileRuleForProseFallback(t *testing.T) {
+	doc := parseScopeHTML(t, `<html><body><article></article><section id="prose"><h1>Guide</h1><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
+	roots, decision, err := FindContentRootsDetailed(doc, Config{Scope: ScopeMain, ProfileRule: ContentRule{Kind: "article"}})
+	if err != nil || len(roots) != 1 || attrValue(roots[0], "id") != "prose" {
+		t.Fatalf("roots=%v decision=%+v err=%v", roots, decision, err)
+	}
+	if len(decision.Candidates) == 0 || decision.Candidates[0].Rule.Kind != "article" || decision.Candidates[0].Accepted || decision.Candidates[0].Reason != "too little visible content" {
+		t.Fatalf("profile candidate evidence=%+v", decision.Candidates)
+	}
+}
+
 func TestFindContentRootsIgnoresHiddenSemanticCandidate(t *testing.T) {
 	doc := parseScopeHTML(t, `<html><body><main hidden><p>`+scopeLongText()+`</p></main><section><p>`+scopeLongText()+scopeLongText()+`</p></section></body></html>`)
 	roots, err := FindContentRoots(doc, Config{Scope: ScopeMain})

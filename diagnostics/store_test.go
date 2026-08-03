@@ -25,7 +25,10 @@ func TestStoreWritesPublicAndInternalDiagnosticsWithoutSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	public, err := os.ReadFile(saved.PublicReportPath)
+	if !strings.HasPrefix(saved.PublicReportPath, "reports/errors/") || filepath.IsAbs(saved.PublicReportPath) || strings.Contains(saved.PublicReportPath, root) {
+		t.Fatalf("public reference = %q", saved.PublicReportPath)
+	}
+	public, err := os.ReadFile(filepath.Join(store.PublicRoot, filepath.Base(saved.PublicReportPath)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +60,7 @@ func TestStorePublicJSONOmitsPrivateDiagnosticPathAndInternalDetail(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	public, err := os.ReadFile(saved.PublicReportPath)
+	public, err := os.ReadFile(filepath.Join(store.PublicRoot, filepath.Base(saved.PublicReportPath)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -68,9 +68,10 @@ func (s *Store) Record(f Failure) (Failure, error) {
 	f = sanitizeFailure(f)
 
 	name := recordName(f)
-	publicPath := filepath.Join(s.PublicRoot, name)
 	internalPath := filepath.Join(s.InternalRoot, name)
-	f.PublicReportPath = publicPath
+	// PublicReportPath crosses the public report boundary. It is a stable,
+	// validated reference from the publish root, never the local write path.
+	f.PublicReportPath = filepath.ToSlash(filepath.Join("reports", "errors", name))
 	f.DiagnosticPath = internalPath
 
 	publicFailure := f

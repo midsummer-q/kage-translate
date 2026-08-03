@@ -16,7 +16,10 @@ import (
 	"golang.org/x/net/html"
 )
 
-const providerName = "deepseek"
+const (
+	providerName                  = "deepseek"
+	maxFormatRecoverySameBatchTry = 3
+)
 
 // Event reports actual completed work without estimates.
 type Event struct {
@@ -62,6 +65,7 @@ type runCoordinator struct {
 	stateRoot      string
 	state          RunState
 	stateMu        sync.Mutex
+	progressMu     sync.Mutex
 	scopeDecisions []ScopeDecision
 }
 
@@ -78,6 +82,25 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 	}
 	if provider == nil {
 		return result, fmt.Errorf("translation provider is required")
+	}
+	// Workers can emit batch-recovery events while the coordinator emits page
+	// outcomes. Preserve the public callback split, but serialize both routes.
+	var progressMu sync.Mutex
+	configuredProgress := cfg.Progress
+	cfg.Progress = func(event Event) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if configuredProgress != nil {
+			configuredProgress(event)
+		}
+	}
+	emitOutcome := func(event Event) {
+		if emit == nil {
+			return
+		}
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		emit(event)
 	}
 	if err := cfg.Validate(); err != nil {
 		return result, err
@@ -230,13 +253,11 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 				stage = "written"
 			}
 		}
-		if emit != nil {
-			emit(Event{
-				Stage: stage, RelPath: outcome.relPath, Action: stage, Completed: completed, Total: len(pages),
-				CacheHits: report.CacheHits, APIRequests: report.APIRequests, Failed: len(report.Failed),
-				Failure: outcome.failure,
-			})
-		}
+		emitOutcome(Event{
+			Stage: stage, RelPath: outcome.relPath, Action: stage, Completed: completed, Total: len(pages),
+			CacheHits: report.CacheHits, APIRequests: report.APIRequests, Failed: len(report.Failed),
+			Failure: outcome.failure,
+		})
 	}
 	if ctx.Err() != nil {
 		report.Cancelled = true
@@ -542,15 +563,30 @@ func publicFailure(failure diagnostics.Failure) diagnostics.Failure {
 	for index := range failure.Advice {
 		failure.Advice[index] = diagnostics.Redact(failure.Advice[index])
 	}
+	failure.PublicReportPath = publicReportPath(failure.PublicReportPath)
+	failure.DiagnosticPath = ""
+	failure.Internal = nil
 	return failure
+}
+
+func publicReportPath(value string) string {
+	value = filepath.ToSlash(strings.TrimSpace(value))
+	if !strings.HasPrefix(value, "reports/errors/") || strings.Contains(value, "\\") || strings.Contains(value, "/../") || strings.Contains(value, ".kage") {
+		return ""
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) < 3 || parts[len(parts)-1] == "" {
+		return ""
+	}
+	return value
 }
 
 // translateAdaptive isolates malformed provider responses without discarding good work.
 func (runner *runCoordinator) translateAdaptive(ctx context.Context, relPath string, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt) (map[string]string, int, *diagnostics.Failure, error) {
-	return runner.translateAdaptiveItems(ctx, relPath, document, items, attempts, false)
+	return runner.translateAdaptiveItems(ctx, relPath, document, items, attempts, false, 0)
 }
 
-func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, relPath string, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt, singletonRetry bool) (map[string]string, int, *diagnostics.Failure, error) {
+func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, relPath string, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt, singletonRetry bool, formatRetries int) (map[string]string, int, *diagnostics.Failure, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, nil, err
 	}
@@ -569,17 +605,38 @@ func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, relPat
 		if errors.As(providerErr, &typed) && (typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
 			return nil, requests, nil, providerErr
 		}
+		if errors.As(providerErr, &typed) && typed.Kind == ProviderErrorResponseValidation && formatRetries+1 < maxFormatRecoverySameBatchTry {
+			*attempts = append(*attempts, diagnostics.Attempt{Action: "retry_same_batch", Outcome: "response_validation", Count: len(batch)})
+			retried, retryRequests, retryFailure, retryErr := runner.translateAdaptiveItems(ctx, relPath, document, items, attempts, singletonRetry, formatRetries+1)
+			return retried, requests + retryRequests, retryFailure, retryErr
+		}
 		failure := classifyProviderFailure(providerErr)
 		failure.Attempts = append(failure.Attempts, (*attempts)...)
+		if errors.As(providerErr, &typed) && typed.Kind == ProviderErrorResponseValidation && len(items) == 1 && typed.Failure.Subcode == ResponseProtectedMarker {
+			translated, fallbackRequests, fallbackErr := runner.translateTextNodes(ctx, items[0].segment)
+			requests += fallbackRequests
+			if fallbackErr != nil {
+				return nil, requests, nil, fallbackErr
+			}
+			if !validDocumentSegment(document, items[0].segment.ID, translated) {
+				fallbackFailure := responseFailure(ResponseProtectedMarker, *attempts)
+				return nil, requests, &fallbackFailure, nil
+			}
+			stored, cacheErr := runner.cache.PutIfAbsent(items[0].key, translated)
+			if cacheErr != nil {
+				return nil, requests, nil, cacheErr
+			}
+			return map[string]string{items[0].segment.ID: stored}, requests, nil, nil
+		}
 		if errors.As(providerErr, &typed) && typed.Kind == ProviderErrorResponseValidation && len(items) > 1 {
 			runner.emitProgress(Event{Stage: "batch_shrinking", Action: "batch_shrinking", RelPath: relPath})
 			middle := len(items) / 2
-			left, leftRequests, leftFailure, leftErr := runner.translateAdaptiveItems(ctx, relPath, document, items[:middle], attempts, false)
+			left, leftRequests, leftFailure, leftErr := runner.translateAdaptiveItems(ctx, relPath, document, items[:middle], attempts, false, 0)
 			requests += leftRequests
 			if leftErr != nil {
 				return left, requests, leftFailure, leftErr
 			}
-			right, rightRequests, rightFailure, rightErr := runner.translateAdaptiveItems(ctx, relPath, document, items[middle:], attempts, false)
+			right, rightRequests, rightFailure, rightErr := runner.translateAdaptiveItems(ctx, relPath, document, items[middle:], attempts, false, 0)
 			requests += rightRequests
 			if rightErr != nil {
 				return right, requests, rightFailure, rightErr
@@ -642,7 +699,7 @@ func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, relPat
 			translations[item.segment.ID] = stored
 			continue
 		}
-		single, singletonRequests, singletonFailure, singletonErr := runner.translateAdaptiveItems(ctx, relPath, document, []keyedSegment{item}, attempts, true)
+		single, singletonRequests, singletonFailure, singletonErr := runner.translateAdaptiveItems(ctx, relPath, document, []keyedSegment{item}, attempts, true, 0)
 		requests += singletonRequests
 		if singletonErr != nil || singletonFailure != nil {
 			return nil, requests, singletonFailure, singletonErr
@@ -655,6 +712,8 @@ func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, relPat
 }
 
 func (runner *runCoordinator) emitProgress(event Event) {
+	runner.progressMu.Lock()
+	defer runner.progressMu.Unlock()
 	if runner.cfg.Progress != nil {
 		runner.cfg.Progress(event)
 	}
