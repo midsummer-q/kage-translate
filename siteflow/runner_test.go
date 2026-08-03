@@ -106,6 +106,16 @@ func TestCaptureFingerprintIsDeterministicAndTracksCaptureOverrides(t *testing.T
 	if captureFingerprint(base) == captureFingerprint(changed) {
 		t.Fatal("crawl delay did not alter fingerprint")
 	}
+	changed = base
+	changed.Reserved = "_other"
+	if captureFingerprint(base) == captureFingerprint(changed) {
+		t.Fatal("reserved path did not alter fingerprint")
+	}
+	changed = base
+	changed.CaptureIdentity = "renderer-v2"
+	if captureFingerprint(base) == captureFingerprint(changed) {
+		t.Fatal("capture identity did not alter fingerprint")
+	}
 }
 
 func TestRunRejectsSameSiteCaptureOverrideAndDifferentSiteWithoutTouchingPublicFiles(t *testing.T) {
@@ -117,6 +127,7 @@ func TestRunRejectsSameSiteCaptureOverrideAndDifferentSiteWithoutTouchingPublicF
 	out := filepath.Join(t.TempDir(), "shared-output")
 	cfg := DefaultConfig(server.URL, out)
 	cfg.HTTPClient = server.Client()
+	cfg.CaptureIdentity = "httptest-capture-v1"
 	cfg.Overrides.SelectorSet, cfg.Overrides.Selector = true, "main"
 	if _, err := Run(context.Background(), cfg, &workflowProvider{}, nil); err != nil {
 		t.Fatalf("initial run: %v", err)
@@ -133,6 +144,11 @@ func TestRunRejectsSameSiteCaptureOverrideAndDifferentSiteWithoutTouchingPublicF
 	override.Overrides.MaxPagesSet, override.Overrides.MaxPages = true, 1
 	if _, err := Run(context.Background(), override, &workflowProvider{}, nil); err == nil || !strings.Contains(err.Error(), "capture settings differ") {
 		t.Fatalf("same-site override error = %v", err)
+	}
+	changedIdentity := cfg
+	changedIdentity.CaptureIdentity = "httptest-capture-v2"
+	if _, err := Run(context.Background(), changedIdentity, &workflowProvider{}, nil); err == nil || !strings.Contains(err.Error(), "capture settings differ") {
+		t.Fatalf("changed capture identity error = %v", err)
 	}
 	different := DefaultConfig("https://other.test/", out)
 	if _, err := Run(context.Background(), different, nil, nil); err == nil || !strings.Contains(err.Error(), "different site") {
@@ -187,6 +203,32 @@ func TestRejectLegacyPublicTranslationStateHandlesCaseVariants(t *testing.T) {
 	}
 	if err := rejectLegacyPublicTranslationState(root); err == nil {
 		t.Fatal("case-variant private staging was accepted")
+	}
+}
+
+func TestRejectLegacyPublicTranslationStateRejectsTopAndChildSymlinks(t *testing.T) {
+	for _, child := range []bool{false, true} {
+		t.Run(map[bool]string{false: "top", true: "child"}[child], func(t *testing.T) {
+			root, target := t.TempDir(), t.TempDir()
+			var link string
+			if child {
+				if err := os.MkdirAll(filepath.Join(root, "_kage"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				link = filepath.Join(root, "_kage", "translate")
+			} else {
+				link = filepath.Join(root, "_kage")
+			}
+			if err := os.Symlink(target, link); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "privilege") || strings.Contains(err.Error(), "1314") {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			if err := rejectLegacyPublicTranslationState(root); err == nil {
+				t.Fatal("symlink private staging was accepted")
+			}
+		})
 	}
 }
 
@@ -289,6 +331,7 @@ func TestRunResumesCaptureAndTranslationWithoutFreshRequests(t *testing.T) {
 	defer server.Close()
 	cfg := DefaultConfig(server.URL, filepath.Join(t.TempDir(), "resume"))
 	cfg.HTTPClient = server.Client()
+	cfg.CaptureIdentity = "httptest-resume-v1"
 	provider := &workflowProvider{}
 	if _, err := Run(context.Background(), cfg, provider, nil); err != nil {
 		t.Fatal(err)

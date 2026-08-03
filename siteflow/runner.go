@@ -55,6 +55,7 @@ type workflowMarker struct {
 	CaptureFingerprint string       `json:"capture_fingerprint"`
 	Clone              CloneSummary `json:"clone"`
 	Complete           bool         `json:"complete"`
+	URL                string       `json:"url,omitempty"`
 }
 
 // Run captures a site in .kage, translates the private mirror, and publishes
@@ -72,16 +73,23 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	}
 	cfg.RunID = workflowRunID(cfg.RunID)
 	summary := Summary{SchemaVersion: 2, RunID: cfg.RunID, URL: diagnostics.Redact(cfg.URL), Overrides: overrideNames(cfg.Overrides)}
-	if err := EnsureLayout(layout); err != nil {
-		return summary, err
-	}
 	seed, err := urlx.ParseSeed(cfg.URL)
 	if err != nil {
 		return summary, err
 	}
-	profile, profileExists, err := LoadProfile(layout.ProfilePath)
+	lock, err := acquireOutputLock(layout.PublicRoot)
 	if err != nil {
 		return summary, err
+	}
+	defer lock.Close()
+	profile, profileExists := Profile{}, false
+	if _, statErr := os.Lstat(layout.ProfilePath); statErr == nil {
+		profile, profileExists, err = LoadProfile(layout.ProfilePath)
+		if err != nil {
+			return summary, err
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return summary, errors.New("workflow profile could not be inspected")
 	}
 	if profileExists && !strings.EqualFold(profile.Host, seed.Hostname()) {
 		return summary, errors.New("workflow output belongs to a different site")
@@ -95,14 +103,23 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 	cloneCfg.Persist = true
 	cloneCfg.HTTPClient = cfg.HTTPClient
 	cloneCfg.Renderer = cfg.Renderer
+	cloneCfg.RendererFactory = cfg.RendererFactory
+	cloneCfg.CaptureIdentity = cfg.CaptureIdentity
 	cloneCfg.RunID = cfg.RunID
 	if profileExists {
 		cloneCfg.PageMode = profile.PreferredPageMode
 	}
 	applyCloneOverrides(&cloneCfg, cfg.Overrides)
 	cloneCfg.Emit = func(event clone.Event) { emitCloneEvent(emit, event) }
-	fingerprint := captureFingerprint(cloneCfg)
-	if err := ensureWorkspaceIdentity(layout.MarkerPath, seed.String(), fingerprint); err != nil {
+	fingerprint := captureFingerprint(cloneCfg, cfg.Overrides)
+	markerComplete, err := inspectWorkspaceIdentity(layout.MarkerPath, seed.String(), fingerprint)
+	if err != nil {
+		return summary, err
+	}
+	if err := EnsureLayout(layout); err != nil {
+		return summary, err
+	}
+	if err := claimWorkspaceIdentity(layout.MarkerPath, seed.String(), fingerprint); err != nil {
 		return summary, err
 	}
 	store := &diagnostics.Store{PublicRoot: layout.ReportErrorsRoot, InternalRoot: layout.DiagnosticsRoot}
@@ -127,7 +144,8 @@ func Run(ctx context.Context, cfg Config, provider translate.Provider, emit func
 
 	cloneResult := clone.Result{}
 	cloneErr := error(nil)
-	if marker, complete := loadWorkflowMarker(layout.MarkerPath, seed.String(), fingerprint); complete {
+	skipAllowed := cfg.CaptureIdentity != "" || (cfg.HTTPClient == nil && cfg.Renderer == nil && cfg.RendererFactory == nil)
+	if marker, complete := loadWorkflowMarker(layout.MarkerPath, seed.String(), fingerprint); complete && markerComplete && skipAllowed {
 		summary.Clone = marker.Clone
 	} else {
 		cloneResult, cloneErr = clone.New(seed, cloneCfg, nil).Run(ctx)
@@ -499,43 +517,9 @@ func overrideNames(overrides Overrides) []string {
 	return names
 }
 
-func ensureWorkspaceIdentity(path, seed, fingerprint string) error {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return saveWorkflowMarker(path, workflowMarker{SchemaVersion: 2, Seed: seed, CaptureFingerprint: fingerprint})
-	}
-	if err != nil {
-		return errors.New("workflow identity could not be read")
-	}
-	var marker workflowMarker
-	if json.Unmarshal(data, &marker) != nil {
-		return errors.New("workflow identity is invalid")
-	}
-	if marker.SchemaVersion == 1 {
-		var legacy struct {
-			URL string `json:"url"`
-		}
-		if json.Unmarshal(data, &legacy) != nil || legacy.URL != seed {
-			return errors.New("workflow output belongs to a different site")
-		}
-		return saveWorkflowMarker(path, workflowMarker{SchemaVersion: 2, Seed: seed, CaptureFingerprint: fingerprint})
-	}
-	if marker.SchemaVersion != 2 || marker.Seed != seed {
-		return errors.New("workflow output belongs to a different site")
-	}
-	if marker.CaptureFingerprint != fingerprint {
-		return errors.New("workflow capture settings differ from the existing output")
-	}
-	return nil
-}
-
 func loadWorkflowMarker(path, wantSeed, wantFingerprint string) (workflowMarker, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return workflowMarker{}, false
-	}
-	var marker workflowMarker
-	if json.Unmarshal(data, &marker) != nil || marker.SchemaVersion != 2 || !marker.Complete || marker.Seed != wantSeed || marker.CaptureFingerprint != wantFingerprint {
+	marker, err := readWorkspaceMarker(path)
+	if err != nil || marker.SchemaVersion != 2 || !marker.Complete || marker.Seed != wantSeed || marker.CaptureFingerprint != wantFingerprint {
 		return workflowMarker{}, false
 	}
 	return marker, true

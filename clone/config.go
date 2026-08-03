@@ -32,6 +32,10 @@ type PageRenderer interface {
 	Close() error
 }
 
+// RendererFactory creates a cloner-owned renderer. It is separate from
+// Renderer so lifecycle ownership is explicit and testable.
+type RendererFactory func() PageRenderer
+
 // Event exposes capture decisions to interactive callers without coupling the
 // crawler to a particular terminal UI.
 type Event struct {
@@ -107,12 +111,14 @@ type Config struct {
 	Force   bool
 	Persist bool
 
-	PageMode    PageMode
-	HTTPClient  *http.Client
-	Renderer    PageRenderer
-	Emit        func(Event)
-	FailureSink diagnostics.Sink
-	RunID       string
+	PageMode        PageMode
+	HTTPClient      *http.Client
+	Renderer        PageRenderer
+	RendererFactory RendererFactory
+	CaptureIdentity string
+	Emit            func(Event)
+	FailureSink     diagnostics.Sink
+	RunID           string
 }
 
 // DefaultUserAgent is a current desktop Chrome UA, used by the asset fetcher and

@@ -334,7 +334,7 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 
 	root, err := html.Parse(strings.NewReader(res.HTML))
 	if err != nil {
-		c.failPage(diagnostics.StageRender, j.u.String(), fmt.Errorf("parse: %w", err))
+		c.failPage(diagnostics.StageParse, j.u.String(), fmt.Errorf("parse: %w", err))
 		return
 	}
 
@@ -369,12 +369,12 @@ func (c *Cloner) processPage(ctx context.Context, j pageItem) {
 
 	var buf strings.Builder
 	if err := html.Render(&buf, root); err != nil {
-		c.failPage(diagnostics.StageRender, j.u.String(), fmt.Errorf("render html: %w", err))
+		c.failPage(diagnostics.StageWrite, j.u.String(), fmt.Errorf("render html: %w", err))
 		return
 	}
 	deduped, err := c.writePage(localFile, []byte(buf.String()))
 	if err != nil {
-		c.failPage(diagnostics.StageRender, j.u.String(), fmt.Errorf("write %s: %w", localFile, err))
+		c.failPage(diagnostics.StageWrite, j.u.String(), fmt.Errorf("write %s: %w", localFile, err))
 		return
 	}
 	c.front.markVisited(key)
@@ -483,15 +483,24 @@ func (c *Cloner) renderer() PageRenderer {
 	c.rendererMu.Lock()
 	defer c.rendererMu.Unlock()
 	if c.pool == nil {
-		c.pool = browser.New(browser.Options{
-			Headless:      c.cfg.Headless,
-			Workers:       c.cfg.BrowserPages,
-			Settle:        c.cfg.Settle,
-			RenderTimeout: c.cfg.RenderTimeout,
-			Scroll:        c.cfg.Scroll,
-			ChromeBin:     c.cfg.ChromeBin,
-			ControlURL:    c.cfg.ControlURL,
-		})
+		if c.cfg.RendererFactory != nil {
+			c.pool = c.cfg.RendererFactory()
+			if c.pool == nil {
+				c.pool = browser.New(browser.Options{
+					Headless: c.cfg.Headless, Workers: c.cfg.BrowserPages, Settle: c.cfg.Settle, RenderTimeout: c.cfg.RenderTimeout, Scroll: c.cfg.Scroll, ChromeBin: c.cfg.ChromeBin, ControlURL: c.cfg.ControlURL,
+				})
+			}
+		} else {
+			c.pool = browser.New(browser.Options{
+				Headless:      c.cfg.Headless,
+				Workers:       c.cfg.BrowserPages,
+				Settle:        c.cfg.Settle,
+				RenderTimeout: c.cfg.RenderTimeout,
+				Scroll:        c.cfg.Scroll,
+				ChromeBin:     c.cfg.ChromeBin,
+				ControlURL:    c.cfg.ControlURL,
+			})
+		}
 		c.ownsRenderer = true
 	}
 	return c.pool

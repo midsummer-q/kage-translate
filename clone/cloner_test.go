@@ -115,6 +115,7 @@ func (r *fakeRenderer) Close() error { return nil }
 
 type closeAwareRenderer struct {
 	closed bool
+	closes int
 	calls  int
 	html   string
 }
@@ -129,6 +130,7 @@ func (r *closeAwareRenderer) Render(_ context.Context, rawURL string) (browser.R
 
 func (r *closeAwareRenderer) Close() error {
 	r.closed = true
+	r.closes++
 	return nil
 }
 
@@ -150,6 +152,29 @@ func TestCallerRendererRemainsOpenAcrossCloneRuns(t *testing.T) {
 	}
 	if renderer.closed || renderer.calls != 2 {
 		t.Fatalf("caller renderer closed=%v calls=%d", renderer.closed, renderer.calls)
+	}
+}
+
+func TestFactoryRendererIsClosedExactlyOncePerCloner(t *testing.T) {
+	seed, _ := urlx.ParseSeed("https://example.test/")
+	var made []*closeAwareRenderer
+	cfg := DefaultConfig()
+	cfg.OutDir = t.TempDir()
+	cfg.RendererFactory = func() PageRenderer {
+		r := &closeAwareRenderer{html: `<html><body>owned</body></html>`}
+		made = append(made, r)
+		return r
+	}
+	cfg.RespectRobots, cfg.FollowSitemap, cfg.Persist = false, false, false
+	cfg.Workers, cfg.AssetWorkers = 1, 1
+	for attempt := 0; attempt < 2; attempt++ {
+		cfg.Refresh = attempt > 0
+		if _, err := New(seed, cfg, nil).Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(made) != 2 || !made[0].closed || !made[1].closed || made[0].closes != 1 || made[1].closes != 1 || made[0].calls != 1 || made[1].calls != 1 {
+		t.Fatalf("factory renderer ownership = %+v", made)
 	}
 }
 

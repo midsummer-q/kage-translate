@@ -2,6 +2,7 @@ package siteflow
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +15,24 @@ import (
 )
 
 type publishManifest struct {
-	SchemaVersion int      `json:"schema_version"`
-	Files         []string `json:"files"`
+	SchemaVersion int           `json:"schema_version"`
+	Files         []managedFile `json:"files"`
 }
+
+type managedFile struct {
+	Path string `json:"path"`
+	Hash string `json:"hash"`
+}
+
+type publishJournal struct {
+	SchemaVersion int           `json:"schema_version"`
+	Phase         string        `json:"phase"`
+	Files         []managedFile `json:"files"`
+	Stale         []managedFile `json:"stale"`
+}
+
+// publishFault is test-only fault injection at durable transaction boundaries.
+var publishFault func(string) error
 
 // publishMirror atomically copies translated public files without exposing
 // workflow metadata. Failed HTML pages are removed only as verified files.
@@ -30,11 +46,15 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 	if err := rejectLegacyPublicTranslationState(publicRoot); err != nil {
 		return err
 	}
+	if err := recoverPublish(publicRoot); err != nil {
+		return err
+	}
 	previous, err := loadPublishManifest(publicRoot)
 	if err != nil {
 		return err
 	}
 	current := make(map[string]string)
+	keys := make(map[string]string)
 	err = filepath.WalkDir(staging, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("translated staging could not be inspected")
@@ -63,6 +83,11 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		if excludedPublicPath(relSlash) || failed[relSlash] {
 			return nil
 		}
+		key := canonicalPublishKey(relSlash)
+		if prior, collision := keys[key]; collision && prior != relSlash {
+			return fmt.Errorf("translated staging has case-colliding paths")
+		}
+		keys[key] = relSlash
 		current[relSlash] = path
 		return nil
 	})
@@ -74,21 +99,142 @@ func publishMirror(staging, publicRoot string, failed map[string]bool) error {
 		files = append(files, rel)
 	}
 	sort.Strings(files)
+	newFiles := make([]managedFile, 0, len(files))
 	for _, rel := range files {
-		if err := atomicCopy(current[rel], filepath.Join(publicRoot, filepath.FromSlash(rel))); err != nil {
-			return err
+		hash, hashErr := fileHash(current[rel])
+		if hashErr != nil {
+			return hashErr
 		}
+		newFiles = append(newFiles, managedFile{Path: rel, Hash: hash})
 	}
-	for _, rel := range previous.Files {
-		if _, stillCurrent := current[rel]; stillCurrent {
-			continue
-		}
-		if err := removeManagedPublishedFile(publicRoot, rel); err != nil {
-			return err
-		}
-	}
-	if err := savePublishManifest(publicRoot, publishManifest{SchemaVersion: 1, Files: files}); err != nil {
+	if err := validateManagedDestinations(publicRoot, previous, newFiles); err != nil {
 		return err
+	}
+	previousByKey := managedByKey(previous.Files)
+	newByKey := managedByKey(newFiles)
+	stale := make([]managedFile, 0)
+	for key, old := range previousByKey {
+		if _, ok := newByKey[key]; !ok {
+			stale = append(stale, old)
+		}
+	}
+	txRoot := publishTransactionRoot(publicRoot)
+	if err := os.RemoveAll(txRoot); err != nil {
+		return fmt.Errorf("publish transaction cleanup failed")
+	}
+	if err := ensureRealDir(filepath.Join(txRoot, "files"), 0o700); err != nil {
+		return err
+	}
+	for _, item := range newFiles {
+		if err := atomicCopy(current[item.Path], filepath.Join(txRoot, "files", filepath.FromSlash(item.Path))); err != nil {
+			return err
+		}
+	}
+	if publishFault != nil {
+		if err := publishFault("prepare"); err != nil {
+			return err
+		}
+	}
+	journal := publishJournal{SchemaVersion: 1, Phase: "prepared", Files: newFiles, Stale: stale}
+	if err := savePublishJournal(publicRoot, journal); err != nil {
+		return err
+	}
+	return applyPublishJournal(publicRoot, journal)
+}
+
+func publishTransactionRoot(root string) string { return filepath.Join(root, ".kage", "publish-tx") }
+func publishJournalPath(root string) string {
+	return filepath.Join(root, ".kage", "publish-journal.json")
+}
+
+func recoverPublish(root string) error {
+	journal, exists, err := loadPublishJournal(root)
+	if err != nil || !exists {
+		return err
+	}
+	return applyPublishJournal(root, journal)
+}
+
+func applyPublishJournal(root string, journal publishJournal) error {
+	txRoot := publishTransactionRoot(root)
+	if journal.Phase != "prepared" {
+		return fmt.Errorf("published journal is invalid")
+	}
+	for _, item := range journal.Files {
+		source := filepath.Join(txRoot, "files", filepath.FromSlash(item.Path))
+		if hash, err := fileHash(source); err != nil || hash != item.Hash {
+			return fmt.Errorf("publish transaction is invalid")
+		}
+		if err := atomicCopy(source, filepath.Join(root, filepath.FromSlash(item.Path))); err != nil {
+			return err
+		}
+	}
+	if publishFault != nil {
+		if err := publishFault("apply"); err != nil {
+			return err
+		}
+	}
+	for _, item := range journal.Stale {
+		if err := removeManagedPublishedFile(root, item.Path); err != nil {
+			return err
+		}
+	}
+	if publishFault != nil {
+		if err := publishFault("delete"); err != nil {
+			return err
+		}
+	}
+	if err := savePublishManifest(root, publishManifest{SchemaVersion: 2, Files: journal.Files}); err != nil {
+		return err
+	}
+	if publishFault != nil {
+		if err := publishFault("manifest"); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(publishJournalPath(root)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("publish journal cleanup failed")
+	}
+	if err := os.RemoveAll(txRoot); err != nil {
+		return fmt.Errorf("publish transaction cleanup failed")
+	}
+	return nil
+}
+
+func canonicalPublishKey(path string) string { return strings.ToLower(filepath.ToSlash(path)) }
+func managedByKey(items []managedFile) map[string]managedFile {
+	out := make(map[string]managedFile, len(items))
+	for _, item := range items {
+		out[canonicalPublishKey(item.Path)] = item
+	}
+	return out
+}
+
+func fileHash(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("published file could not be hashed")
+	}
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum[:]), nil
+}
+
+func validateManagedDestinations(root string, previous publishManifest, current []managedFile) error {
+	old := managedByKey(previous.Files)
+	for _, item := range previous.Files {
+		if hash, err := fileHash(filepath.Join(root, filepath.FromSlash(item.Path))); err != nil || hash != item.Hash {
+			return fmt.Errorf("managed public file was modified")
+		}
+	}
+	for _, item := range current {
+		path := filepath.Join(root, filepath.FromSlash(item.Path))
+		if _, err := os.Lstat(path); err == nil {
+			if _, ok := old[canonicalPublishKey(item.Path)]; !ok {
+				return fmt.Errorf("published destination is user-owned")
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("published destination could not be inspected")
+		}
 	}
 	return nil
 }
@@ -98,7 +244,7 @@ func publishManifestPath(root string) string {
 }
 
 func loadPublishManifest(root string) (publishManifest, error) {
-	data, err := os.ReadFile(publishManifestPath(root))
+	data, err := readBoundedState(publishManifestPath(root))
 	if errors.Is(err, fs.ErrNotExist) {
 		return publishManifest{}, nil
 	}
@@ -106,13 +252,15 @@ func loadPublishManifest(root string) (publishManifest, error) {
 		return publishManifest{}, fmt.Errorf("published manifest could not be read")
 	}
 	var manifest publishManifest
-	if json.Unmarshal(data, &manifest) != nil || manifest.SchemaVersion != 1 {
+	if decodeStrict(data, &manifest) != nil || manifest.SchemaVersion != 2 || len(manifest.Files) > 100000 {
 		return publishManifest{}, fmt.Errorf("published manifest is invalid")
 	}
-	for _, rel := range manifest.Files {
-		if !safePublishPath(filepath.FromSlash(rel)) {
+	seen := map[string]bool{}
+	for _, item := range manifest.Files {
+		if !safePublishPath(filepath.FromSlash(item.Path)) || len(item.Path) > 4096 || len(item.Hash) != 64 || seen[canonicalPublishKey(item.Path)] {
 			return publishManifest{}, fmt.Errorf("published manifest contains an unsafe path")
 		}
+		seen[canonicalPublishKey(item.Path)] = true
 	}
 	return manifest, nil
 }
@@ -123,6 +271,63 @@ func savePublishManifest(root string, manifest publishManifest) error {
 		return err
 	}
 	return atomicWrite(publishManifestPath(root), append(data, '\n'))
+}
+
+func loadPublishJournal(root string) (publishJournal, bool, error) {
+	data, err := readBoundedState(publishJournalPath(root))
+	if errors.Is(err, fs.ErrNotExist) {
+		return publishJournal{}, false, nil
+	}
+	if err != nil {
+		return publishJournal{}, false, fmt.Errorf("published journal could not be read")
+	}
+	var journal publishJournal
+	if decodeStrict(data, &journal) != nil || journal.SchemaVersion != 1 || journal.Phase != "prepared" || len(journal.Files) > 100000 || len(journal.Stale) > 100000 {
+		return publishJournal{}, false, fmt.Errorf("published journal is invalid")
+	}
+	seen := map[string]bool{}
+	for _, group := range [][]managedFile{journal.Files, journal.Stale} {
+		for _, item := range group {
+			key := canonicalPublishKey(item.Path)
+			if !safePublishPath(filepath.FromSlash(item.Path)) || len(item.Path) > 4096 || len(item.Hash) != 64 || seen[key] {
+				return publishJournal{}, false, fmt.Errorf("published journal is invalid")
+			}
+			seen[key] = true
+		}
+	}
+	return journal, true, nil
+}
+
+func savePublishJournal(root string, journal publishJournal) error {
+	data, err := json.Marshal(journal)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(publishJournalPath(root), append(data, '\n'))
+}
+
+func readBoundedState(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxWorkspaceStateBytes+1))
+	if err != nil || len(data) > maxWorkspaceStateBytes {
+		return nil, fmt.Errorf("state is invalid")
+	}
+	return data, nil
+}
+func decodeStrict(data []byte, value any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return fmt.Errorf("extra state")
+	}
+	return nil
 }
 
 func removeManagedPublishedFile(root, rel string) error {
