@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,7 +99,7 @@ func TestStoreRedactsStructuredResponseAndSensitiveHeaders(t *testing.T) {
 	root := t.TempDir()
 	store := Store{
 		PublicRoot:   filepath.Join(root, "public"),
-		InternalRoot: filepath.Join(root, "internal"),
+		InternalRoot: filepath.Join(root, ".kage", "diagnostics"),
 	}
 	saved, err := store.Record(Failure{
 		RunID: "run", Stage: StageValidate, Code: "invalid", Message: "invalid",
@@ -127,5 +128,57 @@ func TestStoreRedactsStructuredResponseAndSensitiveHeaders(t *testing.T) {
 	}
 	if !bytes.Contains(internal, []byte("safe-value")) || !bytes.Contains(internal, []byte("safe")) {
 		t.Fatal("internal diagnostic lost non-sensitive context")
+	}
+}
+
+func TestStoreRejectsResponseBodyOutsideKageDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	publicRoot := filepath.Join(root, "reports", "errors")
+	internalRoot := filepath.Join(root, "internal")
+	store := Store{PublicRoot: publicRoot, InternalRoot: internalRoot}
+	if _, err := store.Record(Failure{
+		RunID: "run", Stage: StageValidate, Code: "invalid", Message: "invalid",
+		Internal: &Internal{ResponseBody: `{"raw":"full response"}`},
+	}); err == nil {
+		t.Fatal("Record accepted a response body outside .kage/diagnostics")
+	}
+	for _, path := range []string{publicRoot, internalRoot} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("Record created a root after rejecting response-body storage")
+		}
+	}
+}
+
+func TestStoreRejectsEqualAndOverlappingRoots(t *testing.T) {
+	root := t.TempDir()
+	internalRoot := filepath.Join(root, ".kage", "diagnostics")
+	for _, roots := range []struct {
+		name   string
+		public string
+	}{
+		{name: "equal", public: internalRoot},
+		{name: "public ancestor", public: filepath.Dir(internalRoot)},
+		{name: "public descendant", public: filepath.Join(internalRoot, "public")},
+	} {
+		t.Run(roots.name, func(t *testing.T) {
+			store := Store{PublicRoot: roots.public, InternalRoot: internalRoot}
+			if _, err := store.Record(Failure{RunID: "run", Stage: StageWrite, Code: "failed", Message: "failed"}); err == nil {
+				t.Fatal("Record accepted equal or overlapping diagnostic roots")
+			}
+		})
+	}
+}
+
+func TestMarshalBoundedCountsTrailingNewline(t *testing.T) {
+	exact := strings.Repeat("x", maxPublicRecord-3)
+	encoded, err := marshalBounded(exact, maxPublicRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(encoded) != maxPublicRecord {
+		t.Fatal("exact-limit record has the wrong byte length")
+	}
+	if _, err := marshalBounded(exact+"x", maxPublicRecord); err == nil {
+		t.Fatal("record larger than the byte limit was accepted")
 	}
 }

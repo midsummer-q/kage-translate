@@ -41,6 +41,16 @@ func (s *Store) Record(f Failure) (Failure, error) {
 	if Redact(s.PublicRoot) != s.PublicRoot || Redact(s.InternalRoot) != s.InternalRoot {
 		return Failure{}, errors.New("diagnostic roots must not contain credentials")
 	}
+	overlaps, err := rootsOverlap(s.PublicRoot, s.InternalRoot)
+	if err != nil {
+		return Failure{}, err
+	}
+	if overlaps {
+		return Failure{}, errors.New("public and internal diagnostic roots must not overlap")
+	}
+	if f.Internal != nil && f.Internal.ResponseBody != "" && !isInternalResponseRoot(s.InternalRoot) {
+		return Failure{}, errors.New("response bodies require a .kage/diagnostics internal root")
+	}
 	if err := secureMkdirAll(s.PublicRoot); err != nil {
 		return Failure{}, err
 	}
@@ -184,10 +194,36 @@ func marshalBounded(value any, maxBytes int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal diagnostic record: %w", err)
 	}
+	encoded = append(encoded, '\n')
 	if len(encoded) > maxBytes {
 		return nil, errors.New("diagnostic record exceeds size limit")
 	}
-	return append(encoded, '\n'), nil
+	return encoded, nil
+}
+
+func isInternalResponseRoot(root string) bool {
+	clean := filepath.Clean(root)
+	return filepath.Base(clean) == "diagnostics" && filepath.Base(filepath.Dir(clean)) == ".kage"
+}
+
+func rootsOverlap(first, second string) (bool, error) {
+	firstAbs, err := filepath.Abs(first)
+	if err != nil {
+		return false, fmt.Errorf("resolve public diagnostic root: %w", err)
+	}
+	secondAbs, err := filepath.Abs(second)
+	if err != nil {
+		return false, fmt.Errorf("resolve internal diagnostic root: %w", err)
+	}
+	return pathContains(firstAbs, secondAbs) || pathContains(secondAbs, firstAbs), nil
+}
+
+func pathContains(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }
 
 func writeAtomic(root, name string, data []byte) (err error) {
