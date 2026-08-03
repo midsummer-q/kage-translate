@@ -267,39 +267,51 @@ func TestPublishMirrorRemovesOnlyVerifiedInScopeCaptureFailure(t *testing.T) {
 func TestSummaryFailuresAreSortedDeduplicatedAndByteStable(t *testing.T) {
 	seed, _ := urlx.ParseSeed("https://example.test/")
 	cfg := clone.DefaultConfig()
-	firstFailure := diagnostics.Failure{RunID: "run", Time: time.Date(2026, 8, 3, 1, 2, 3, 0, time.UTC), URL: "https://example.test/a?attempt=one", RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "same", Subcode: "same", Message: "first message", Cause: "first cause", HTTPStatus: 400, ResponseLength: 7, ResponsePreview: "first preview", Retryable: true, Attempts: []diagnostics.Attempt{{Action: "request", Outcome: "first", Count: 1}}, Advice: []string{"first advice"}}
-	secondFailure := diagnostics.Failure{RunID: "run", Time: time.Date(2026, 8, 3, 1, 2, 4, 0, time.UTC), URL: "https://example.test/a?attempt=two", RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "same", Subcode: "same", Message: "second message", Cause: "second cause", HTTPStatus: 429, ResponseLength: 8, ResponsePreview: "second preview", Retryable: false, Attempts: []diagnostics.Attempt{{Action: "request", Outcome: "second", Count: 2}}, Advice: []string{"second advice"}}
+	// These two records intentionally collide under the former partial key:
+	// RelPath, URL, Stage, Code, and Subcode are exactly equal. Their emitted
+	// public fields differ, so both must survive and sort deterministically.
+	firstFailure := diagnostics.Failure{RunID: "run", Time: time.Date(2026, 8, 3, 1, 2, 3, 0, time.UTC), URL: "https://example.test/a", RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "same", Subcode: "same", Message: "first message", Cause: "first cause", HTTPStatus: 400, ResponseLength: 7, ResponsePreview: "first preview", Retryable: true, Attempts: []diagnostics.Attempt{{Action: "request", Outcome: "first", Count: 1}}, Advice: []string{"first advice"}}
+	secondFailure := diagnostics.Failure{RunID: "run", Time: time.Date(2026, 8, 3, 1, 2, 4, 0, time.UTC), URL: "https://example.test/a", RelPath: "a/index.html", Stage: diagnostics.StageTranslate, Code: "same", Subcode: "same", Message: "second message", Cause: "second cause", HTTPStatus: 429, ResponseLength: 8, ResponsePreview: "second preview", Retryable: false, Attempts: []diagnostics.Attempt{{Action: "request", Outcome: "second", Count: 2}}, Advice: []string{"second advice"}}
 	duplicate := firstFailure
 	duplicate.Internal = &diagnostics.Internal{ResponseBody: "private and never public"}
-	cloneResult := clone.Result{Failures: []clone.Failure{{Kind: "page", URL: "https://example.test/a", Detail: firstFailure}, {Kind: "page", URL: "https://example.test/a", Detail: duplicate}}}
-	report := translate.Report{Failures: []translate.PageFailure{{RelPath: "a/index.html", Detail: secondFailure}}}
-	first := summaryFailures(seed, cfg, cloneResult, report)
-	second := summaryFailures(seed, cfg, clone.Result{Failures: []clone.Failure{{Kind: "page", URL: "https://example.test/a", Detail: duplicate}, {Kind: "page", URL: "https://example.test/a", Detail: firstFailure}}}, translate.Report{Failures: []translate.PageFailure{{RelPath: "a/index.html", Detail: secondFailure}}})
-	if len(first) != 2 || len(second) != 2 {
-		t.Fatalf("only exact public duplicates must dedupe: first=%+v second=%+v", first, second)
-	}
-	for index := range first {
-		if failureKey(first[index]) != failureKey(second[index]) {
-			t.Fatalf("permuted failures changed order: first=%+v second=%+v", first, second)
-		}
-	}
 	path := filepath.Join(t.TempDir(), "summary.json")
-	if err := saveSummary(path, Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: first}); err != nil {
-		t.Fatal(err)
+	orders := [][]diagnostics.Failure{
+		{firstFailure, secondFailure, duplicate},
+		{duplicate, secondFailure, firstFailure},
+		{secondFailure, firstFailure, duplicate},
 	}
-	firstBytes, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := saveSummary(path, Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: second}); err != nil {
-		t.Fatal(err)
-	}
-	secondBytes, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(firstBytes) != string(secondBytes) {
-		t.Fatalf("permuted saves differ:\n%s\n%s", firstBytes, secondBytes)
+	var wantBytes []byte
+	for orderIndex, order := range orders {
+		cloneResult := clone.Result{Failures: make([]clone.Failure, len(order))}
+		for index, detail := range order {
+			cloneResult.Failures[index] = clone.Failure{Kind: "page", URL: "https://example.test/a", Detail: detail}
+		}
+		failures := summaryFailures(seed, cfg, cloneResult, translate.Report{})
+		if len(failures) != 2 {
+			t.Fatalf("only exact public duplicates must dedupe (order %d): %+v", orderIndex, failures)
+		}
+		if failures[0].Message != "first message" || failures[1].Message != "second message" {
+			t.Fatalf("legacy-key ties lost deterministic total order (order %d): %+v", orderIndex, failures)
+		}
+		for _, failure := range failures {
+			if failure.RelPath != "a/index.html" || failure.URL != "https://example.test/a" || failure.Stage != diagnostics.StageTranslate || failure.Code != "same" || failure.Subcode != "same" {
+				t.Fatalf("fixture did not preserve the former key collision: %+v", failure)
+			}
+		}
+		for repeat := 0; repeat < 2; repeat++ {
+			if err := saveSummary(path, Summary{SchemaVersion: 1, Clone: publicCloneSummary(seed, cfg, cloneResult), Failures: failures}); err != nil {
+				t.Fatal(err)
+			}
+			gotBytes, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wantBytes == nil {
+				wantBytes = gotBytes
+			} else if string(wantBytes) != string(gotBytes) {
+				t.Fatalf("permuted/repeated saves differ (order %d repeat %d):\n%s\n%s", orderIndex, repeat, wantBytes, gotBytes)
+			}
+		}
 	}
 }
 
