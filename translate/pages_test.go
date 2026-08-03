@@ -72,6 +72,31 @@ func TestDiscoverPagesAppliesLimitAfterDeterministicSort(t *testing.T) {
 	}
 }
 
+func TestDiscoverPagesSelectsExactNormalizedPathsWithoutGlobs(t *testing.T) {
+	parent := t.TempDir()
+	source := filepath.Join(parent, "example.com")
+	writeFixture(t, source, "a[1].html", "brackets")
+	writeFixture(t, source, "a1.html", "plain")
+	writeFixture(t, source, "guide/index.html", "guide")
+
+	cfg := DefaultConfig(source)
+	cfg.ExactPaths = []string{"guide/index.html", "a[1].html"}
+	pages, err := DiscoverPages(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []string{pages[0].RelPath, pages[1].RelPath}
+	want := []string{"a[1].html", "guide/index.html"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("paths = %v, want %v", got, want)
+	}
+
+	cfg.ExactPaths = []string{"../outside.html"}
+	if _, err := DiscoverPages(cfg); err == nil {
+		t.Fatal("unsafe exact path was accepted")
+	}
+}
+
 func TestDiscoverPagesRejectsSymlinkEntry(t *testing.T) {
 	parent := t.TempDir()
 	source := filepath.Join(parent, "example.com")

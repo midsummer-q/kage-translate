@@ -25,6 +25,10 @@ func DiscoverPages(cfg Config) ([]Page, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	exact := make(map[string]bool, len(cfg.ExactPaths))
+	for _, rel := range cfg.ExactPaths {
+		exact[filepath.ToSlash(strings.TrimSpace(rel))] = true
+	}
 	source, err := filepath.Abs(cfg.SourceDir)
 	if err != nil {
 		return nil, fmt.Errorf("translation source directory could not be resolved")
@@ -63,7 +67,8 @@ func DiscoverPages(cfg Config) ([]Page, error) {
 		if !strings.EqualFold(filepath.Ext(entry.Name()), ".html") {
 			return nil
 		}
-		if !matchesSelection(relSlash, cfg.Include, true) || matchesSelection(relSlash, cfg.Exclude, false) {
+		if (len(exact) > 0 && !exact[relSlash]) ||
+			(len(exact) == 0 && (!matchesSelection(relSlash, cfg.Include, true) || matchesSelection(relSlash, cfg.Exclude, false))) {
 			return nil
 		}
 		relPaths = append(relPaths, relSlash)

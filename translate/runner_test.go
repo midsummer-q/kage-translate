@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tamnd/kage/diagnostics"
 )
 
 func TestRunTranslatesSelectedPagesAndPreservesMirror(t *testing.T) {
@@ -350,11 +353,105 @@ func TestRunSplitsMarkerInvalidSingletonAroundProtectedNodes(t *testing.T) {
 	}
 }
 
+func TestRunSplitsFormatInvalidBatchesUntilOnlyBadNodeFails(t *testing.T) {
+	provider := &formatFailingProvider{failText: "BAD"}
+	cfg := fixtureConfig(t, `<main><p>GOOD A</p><p>BAD</p><p>GOOD B</p></main>`)
+	cfg.BatchSize = 4
+	sink := &recordingSink{}
+	cfg.FailureSink = sink
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Failed) != 1 {
+		t.Fatalf("%+v", result.Report)
+	}
+	if !slices.Equal(provider.batchSizes, []int{3, 1, 2, 1, 1}) {
+		t.Fatalf("batch sizes = %v", provider.batchSizes)
+	}
+	detail := result.Report.Failures[0].Detail
+	if detail.Subcode != ResponseNotJSON || len(detail.Attempts) == 0 {
+		t.Fatalf("detail = %+v", detail)
+	}
+	if len(sink.failures) != 1 || sink.failures[0].RelPath != "page.html" {
+		t.Fatalf("sink failures = %+v", sink.failures)
+	}
+}
+
+func TestRunReportsProtectedMarkerMismatchAfterFallback(t *testing.T) {
+	cfg := fixtureConfig(t, `<main><p>How to use <strong>GDB</strong></p></main>`)
+	provider := &alwaysMarkerMismatchProvider{}
+	result, err := Run(context.Background(), cfg, provider, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Report.Failed) != 1 || len(result.Report.Failures) != 1 {
+		t.Fatalf("result = %+v", result.Report)
+	}
+	if result.Report.Failures[0].Detail.Subcode != ResponseProtectedMarker {
+		t.Fatalf("detail = %+v", result.Report.Failures[0].Detail)
+	}
+	if provider.callCount() < 3 {
+		t.Fatalf("provider calls = %d, want singleton retry and text-node fallback", provider.callCount())
+	}
+}
+
 type fakeProvider struct {
 	mu        sync.Mutex
 	calls     int
 	afterCall func(int)
 }
+
+type recordingSink struct {
+	failures []diagnostics.Failure
+}
+
+func (sink *recordingSink) Record(failure diagnostics.Failure) (diagnostics.Failure, error) {
+	sink.failures = append(sink.failures, failure)
+	failure.PublicReportPath = "public/report.json"
+	failure.DiagnosticPath = "internal/report.json"
+	return failure, nil
+}
+
+type formatFailingProvider struct {
+	failText   string
+	batchSizes []int
+}
+
+func (provider *formatFailingProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.batchSizes = append(provider.batchSizes, len(segments))
+	for _, segment := range segments {
+		if strings.Contains(segment.Text, provider.failText) {
+			return BatchResult{APIRequests: 1}, &ProviderError{
+				Kind: ProviderErrorResponseValidation,
+				Failure: diagnostics.Failure{
+					Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Subcode: ResponseNotJSON,
+					Message: "model response format invalid", Attempts: []diagnostics.Attempt{{Action: "provider", Outcome: "not_json", Count: 1}},
+				},
+			}
+		}
+	}
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = segment.Text
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+type alwaysMarkerMismatchProvider struct {
+	calls int
+}
+
+func (provider *alwaysMarkerMismatchProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
+	provider.calls++
+	translations := make(map[string]string, len(segments))
+	for _, segment := range segments {
+		translations[segment.ID] = segment.Text + "[[KAGE_T0]]"
+	}
+	return BatchResult{Translations: translations, APIRequests: 1}, nil
+}
+
+func (provider *alwaysMarkerMismatchProvider) callCount() int { return provider.calls }
 
 func (provider *fakeProvider) Translate(_ context.Context, segments []Segment, _ string, _ Glossary) (BatchResult, error) {
 	provider.mu.Lock()
@@ -529,6 +626,17 @@ func runnerConfig(source, out string) Config {
 	cfg.OutDir = out
 	cfg.Include = []string{"selected/**"}
 	cfg.BatchSize = 20
+	cfg.Workers = 1
+	return cfg
+}
+
+func fixtureConfig(t *testing.T, body string) Config {
+	t.Helper()
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	writeTestFile(t, filepath.Join(source, "page.html"), "<!doctype html><html><body>"+body+"</body></html>")
+	cfg := DefaultConfig(source)
+	cfg.OutDir = filepath.Join(root, "out")
 	cfg.Workers = 1
 	return cfg
 }

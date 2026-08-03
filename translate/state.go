@@ -10,10 +10,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/tamnd/kage/diagnostics"
 )
 
 const (
 	stateSchemaVersion     = 1
+	reportSchemaVersion    = 2
 	maxConfigSnapshotBytes = int64(1 << 20)
 	maxRunStateBytes       = int64(16 << 20)
 	maxReportBytes         = int64(4 << 20)
@@ -56,13 +59,20 @@ type RunState struct {
 
 // Report contains actual run outcomes and counters only.
 type Report struct {
-	SchemaVersion int      `json:"schema_version"`
-	Selected      []string `json:"selected"`
-	Succeeded     []string `json:"succeeded"`
-	Failed        []string `json:"failed"`
-	CacheHits     int      `json:"cache_hits"`
-	APIRequests   int      `json:"api_requests"`
-	Cancelled     bool     `json:"cancelled"`
+	SchemaVersion int           `json:"schema_version"`
+	Selected      []string      `json:"selected"`
+	Succeeded     []string      `json:"succeeded"`
+	Failed        []string      `json:"failed"`
+	Failures      []PageFailure `json:"failures,omitempty"`
+	CacheHits     int           `json:"cache_hits"`
+	APIRequests   int           `json:"api_requests"`
+	Cancelled     bool          `json:"cancelled"`
+}
+
+// PageFailure is the public diagnostic attached to one failed page.
+type PageFailure struct {
+	RelPath string              `json:"rel_path"`
+	Detail  diagnostics.Failure `json:"detail"`
 }
 
 // ConfigSnapshot identifies all non-secret translation semantics of a mirror.
@@ -184,10 +194,30 @@ func (state *RunState) Transition(next PageState) error {
 
 // SaveReport sorts paths and atomically stores bounded, non-sensitive results.
 func SaveReport(root string, report Report) error {
-	if report.CacheHits < 0 || report.APIRequests < 0 {
-		return fmt.Errorf("translation report counters are invalid")
+	report.SchemaVersion = reportSchemaVersion
+	if err := normalizeReport(&report); err != nil {
+		return err
 	}
-	report.SchemaVersion = stateSchemaVersion
+	return writeMetadataJSON(root, "report.json", maxReportBytes, report)
+}
+
+// LoadReport reads a strict bounded report, or reports a clean miss.
+func LoadReport(root string) (Report, bool, error) {
+	var report Report
+	exists, err := readMetadataJSON(root, "report.json", maxReportBytes, &report)
+	if err != nil || !exists {
+		return Report{}, exists, err
+	}
+	if err := normalizeReport(&report); err != nil {
+		return Report{}, false, err
+	}
+	return report, true, nil
+}
+
+func normalizeReport(report *Report) error {
+	if report == nil || report.SchemaVersion != reportSchemaVersion || report.CacheHits < 0 || report.APIRequests < 0 {
+		return fmt.Errorf("translation report is invalid")
+	}
 	report.Selected = sortedPaths(report.Selected)
 	report.Succeeded = sortedPaths(report.Succeeded)
 	report.Failed = sortedPaths(report.Failed)
@@ -196,7 +226,35 @@ func SaveReport(root string, report Report) error {
 			return fmt.Errorf("translation report path is invalid")
 		}
 	}
-	return writeMetadataJSON(root, "report.json", maxReportBytes, report)
+	for index := range report.Failures {
+		failure := &report.Failures[index]
+		if !safeRelativePath(failure.RelPath) || failure.Detail.Stage == "" || strings.TrimSpace(failure.Detail.Code) == "" {
+			return fmt.Errorf("translation report failure is invalid")
+		}
+		failure.Detail = redactReportFailure(failure.Detail)
+	}
+	sort.Slice(report.Failures, func(i, j int) bool { return report.Failures[i].RelPath < report.Failures[j].RelPath })
+	return nil
+}
+
+func redactReportFailure(failure diagnostics.Failure) diagnostics.Failure {
+	failure.RunID = diagnostics.Redact(failure.RunID)
+	failure.URL = diagnostics.Redact(failure.URL)
+	failure.RelPath = diagnostics.Redact(failure.RelPath)
+	failure.Code = diagnostics.Redact(failure.Code)
+	failure.Subcode = diagnostics.Redact(failure.Subcode)
+	failure.Message = diagnostics.Redact(failure.Message)
+	failure.Cause = diagnostics.Redact(failure.Cause)
+	failure.ResponsePreview = diagnostics.Preview(failure.ResponsePreview, 1024)
+	for index := range failure.Attempts {
+		failure.Attempts[index].Action = diagnostics.Redact(failure.Attempts[index].Action)
+		failure.Attempts[index].Outcome = diagnostics.Redact(failure.Attempts[index].Outcome)
+	}
+	for index := range failure.Advice {
+		failure.Advice[index] = diagnostics.Redact(failure.Advice[index])
+	}
+	failure.Internal = nil
+	return failure
 }
 
 func newRunState() RunState {

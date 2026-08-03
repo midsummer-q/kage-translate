@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
+	"github.com/tamnd/kage/diagnostics"
 	"golang.org/x/net/html"
 )
 
@@ -18,13 +20,13 @@ const providerName = "deepseek"
 
 // Event reports actual completed work without estimates.
 type Event struct {
-	Stage       string
-	RelPath     string
-	Completed   int
-	Total       int
-	CacheHits   int
-	APIRequests int
-	Failed      int
+	Stage, RelPath, Action string
+	Completed              int
+	Total                  int
+	CacheHits              int
+	APIRequests            int
+	Failed                 int
+	Failure                *diagnostics.Failure
 }
 
 // Result identifies the translated mirror and its final run report.
@@ -45,6 +47,7 @@ type pageOutcome struct {
 	cacheHits   int
 	apiRequests int
 	fatal       error
+	failure     *diagnostics.Failure
 }
 
 type runCoordinator struct {
@@ -134,7 +137,7 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 		stateRoot: cfg.OutDir, state: state,
 	}
 
-	report := Report{SchemaVersion: stateSchemaVersion, Selected: make([]string, 0, len(pages))}
+	report := Report{SchemaVersion: reportSchemaVersion, Selected: make([]string, 0, len(pages))}
 	for _, page := range pages {
 		report.Selected = append(report.Selected, page.RelPath)
 	}
@@ -193,6 +196,9 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 			stage = "fatal"
 		case outcome.failed:
 			report.Failed = append(report.Failed, outcome.relPath)
+			if outcome.failure != nil {
+				report.Failures = append(report.Failures, PageFailure{RelPath: outcome.relPath, Detail: *outcome.failure})
+			}
 			completed++
 			stage = "failed"
 		case outcome.succeeded:
@@ -206,8 +212,9 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 		}
 		if emit != nil {
 			emit(Event{
-				Stage: stage, RelPath: outcome.relPath, Completed: completed, Total: len(pages),
+				Stage: stage, RelPath: outcome.relPath, Action: stage, Completed: completed, Total: len(pages),
 				CacheHits: report.CacheHits, APIRequests: report.APIRequests, Failed: len(report.Failed),
+				Failure: outcome.failure,
 			})
 		}
 	}
@@ -217,6 +224,7 @@ func Run(ctx context.Context, cfg Config, provider Provider, emit EmitFunc) (Res
 	report.Selected = sortedPaths(report.Selected)
 	report.Succeeded = sortedPaths(report.Succeeded)
 	report.Failed = sortedPaths(report.Failed)
+	sort.Slice(report.Failures, func(i, j int) bool { return report.Failures[i].RelPath < report.Failures[j].RelPath })
 	result.Report = report
 	if err := SaveReport(cfg.OutDir, report); err != nil && fatalErr == nil {
 		fatalErr = err
@@ -249,15 +257,15 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 
 	document, err := parsePageDocument(page.SourcePath)
 	if err != nil {
-		return runner.failPage(page, FailureContentScope, outcome)
+		return runner.failPage(page, contentFailure(err), outcome)
 	}
 	roots, err := FindContentRoots(document, runner.cfg)
 	if err != nil {
-		return runner.failPage(page, FailureContentScope, outcome)
+		return runner.failPage(page, contentFailure(err), outcome)
 	}
 	segmentDocument, segments, err := ExtractSegments(document, roots)
 	if err != nil {
-		return runner.failPage(page, FailureContentScope, outcome)
+		return runner.failPage(page, contentFailure(err), outcome)
 	}
 	if status == StatusPending {
 		if err := runner.advancePage(page, StatusExtracted, ""); err != nil {
@@ -295,100 +303,25 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 		if end > len(missing) {
 			end = len(missing)
 		}
-		batchItems := missing[start:end]
-		batch := make([]Segment, len(batchItems))
-		for index := range batchItems {
-			batch[index] = batchItems[index].segment
-		}
-		batchResult, providerErr := runner.provider.Translate(ctx, batch, runner.cfg.TargetLanguage, runner.glossary)
-		outcome.apiRequests += batchResult.APIRequests
-		if providerErr != nil {
-			if ctx.Err() != nil || errors.Is(providerErr, context.Canceled) || errors.Is(providerErr, context.DeadlineExceeded) {
+		batchTranslations, requests, failure, translateErr := runner.translateAdaptive(ctx, segmentDocument, missing[start:end], &[]diagnostics.Attempt{})
+		outcome.apiRequests += requests
+		if translateErr != nil {
+			if ctx.Err() != nil || errors.Is(translateErr, context.Canceled) || errors.Is(translateErr, context.DeadlineExceeded) {
 				outcome.cancelled = true
 				return outcome
 			}
-			failed := runner.failPage(page, classifyProviderFailure(providerErr), outcome)
-			var typed *ProviderError
-			if errors.As(providerErr, &typed) &&
-				(typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
-				failed.fatal = providerErr
-			}
-			return failed
+			outcome.fatal = translateErr
+			return outcome
 		}
-		if batchResult.APIRequests < 0 || !validBatchTranslations(batch, batchResult.Translations) {
-			return runner.failPage(page, FailureResponseValidation, outcome)
+		if failure != nil {
+			return runner.failPage(page, *failure, outcome)
 		}
-		invalidItems := make([]keyedSegment, 0)
-		for _, item := range batchItems {
-			translated := batchResult.Translations[item.segment.ID]
-			if !validDocumentSegment(segmentDocument, item.segment.ID, translated) {
-				invalidItems = append(invalidItems, item)
-				continue
-			}
-			stored, err := runner.cache.PutIfAbsent(item.key, translated)
-			if err != nil {
-				outcome.fatal = err
-				return outcome
-			}
-			translations[item.segment.ID] = stored
-		}
-		for _, item := range invalidItems {
-			if err := ctx.Err(); err != nil {
-				outcome.cancelled = true
-				return outcome
-			}
-			singleton := []Segment{item.segment}
-			retryResult, retryErr := runner.provider.Translate(ctx, singleton, runner.cfg.TargetLanguage, runner.glossary)
-			outcome.apiRequests += retryResult.APIRequests
-			if retryErr != nil {
-				if ctx.Err() != nil || errors.Is(retryErr, context.Canceled) || errors.Is(retryErr, context.DeadlineExceeded) {
-					outcome.cancelled = true
-					return outcome
-				}
-				failed := runner.failPage(page, classifyProviderFailure(retryErr), outcome)
-				var typed *ProviderError
-				if errors.As(retryErr, &typed) &&
-					(typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
-					failed.fatal = retryErr
-				}
-				return failed
-			}
-			translated := retryResult.Translations[item.segment.ID]
-			if retryResult.APIRequests < 0 || !validBatchTranslations(singleton, retryResult.Translations) {
-				return runner.failPage(page, FailureResponseValidation, outcome)
-			}
-			if !validDocumentSegment(segmentDocument, item.segment.ID, translated) {
-				var fallbackErr error
-				var fallbackRequests int
-				translated, fallbackRequests, fallbackErr = runner.translateTextNodes(ctx, item.segment)
-				outcome.apiRequests += fallbackRequests
-				if fallbackErr != nil {
-					if ctx.Err() != nil || errors.Is(fallbackErr, context.Canceled) || errors.Is(fallbackErr, context.DeadlineExceeded) {
-						outcome.cancelled = true
-						return outcome
-					}
-					failed := runner.failPage(page, classifyProviderFailure(fallbackErr), outcome)
-					var typed *ProviderError
-					if errors.As(fallbackErr, &typed) &&
-						(typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
-						failed.fatal = fallbackErr
-					}
-					return failed
-				}
-				if !validDocumentSegment(segmentDocument, item.segment.ID, translated) {
-					return runner.failPage(page, FailureResponseValidation, outcome)
-				}
-			}
-			stored, err := runner.cache.PutIfAbsent(item.key, translated)
-			if err != nil {
-				outcome.fatal = err
-				return outcome
-			}
-			translations[item.segment.ID] = stored
+		for id, translated := range batchTranslations {
+			translations[id] = translated
 		}
 	}
 	if err := segmentDocument.Apply(translations); err != nil {
-		return runner.failPage(page, FailureResponseValidation, outcome)
+		return runner.failPage(page, responseFailure(ResponseProtectedMarker, nil), outcome)
 	}
 	if status == StatusExtracted {
 		if err := runner.advancePage(page, StatusTranslated, ""); err != nil {
@@ -398,14 +331,14 @@ func (runner *runCoordinator) processPage(ctx context.Context, page Page) pageOu
 	}
 	rendered, err := segmentDocument.Render()
 	if err != nil {
-		return runner.failPage(page, FailureWrite, outcome)
+		return runner.failPage(page, writeFailure(err), outcome)
 	}
 	if err := writeTranslatedPage(page.DestPath, rendered); err != nil {
-		return runner.failPage(page, FailureWrite, outcome)
+		return runner.failPage(page, writeFailure(err), outcome)
 	}
 	outputHash, err := hashRegularFile(page.DestPath)
 	if err != nil {
-		return runner.failPage(page, FailureWrite, outcome)
+		return runner.failPage(page, writeFailure(err), outcome)
 	}
 	if err := runner.advancePage(page, StatusWritten, outputHash); err != nil {
 		outcome.fatal = err
@@ -474,12 +407,29 @@ func (runner *runCoordinator) advancePage(page Page, status PageStatus, outputHa
 	return SaveRunState(runner.stateRoot, runner.state)
 }
 
-func (runner *runCoordinator) failPage(page Page, failure string, outcome pageOutcome) pageOutcome {
+func (runner *runCoordinator) failPage(page Page, failure diagnostics.Failure, outcome pageOutcome) pageOutcome {
+	failure = publicFailure(failure)
+	failure.RunID = diagnostics.Redact(runner.cfg.RunID)
+	failure.URL = page.RelPath
+	failure.RelPath = page.RelPath
+	if runner.cfg.FailureSink != nil {
+		recorded, err := runner.cfg.FailureSink.Record(failure)
+		if err != nil {
+			if failure.Cause == "" {
+				failure.Cause = "diagnostic_write_failed"
+			} else {
+				failure.Cause += "; diagnostic_write_failed"
+			}
+		} else {
+			failure = publicFailure(recorded)
+		}
+	}
+	failure.Internal = nil
 	runner.stateMu.Lock()
 	defer runner.stateMu.Unlock()
 	next := PageState{
 		RelPath: page.RelPath, SourceHash: page.SourceHash, ConfigFingerprint: runner.fingerprint,
-		Failure: failure, Status: StatusFailed,
+		Failure: failureClass(failure), Status: StatusFailed,
 	}
 	if err := runner.state.Transition(next); err != nil {
 		outcome.fatal = err
@@ -490,15 +440,184 @@ func (runner *runCoordinator) failPage(page Page, failure string, outcome pageOu
 		return outcome
 	}
 	outcome.failed = true
+	outcome.failure = &failure
 	return outcome
 }
 
-func classifyProviderFailure(err error) string {
-	var typed *ProviderError
-	if errors.As(err, &typed) && typed.Kind == ProviderErrorResponseValidation {
+func failureClass(failure diagnostics.Failure) string {
+	if failure.Stage == diagnostics.StageContent {
+		return FailureContentScope
+	}
+	if failure.Stage == diagnostics.StageValidate {
 		return FailureResponseValidation
 	}
+	if failure.Stage == diagnostics.StageWrite {
+		return FailureWrite
+	}
 	return FailureProvider
+}
+
+func classifyProviderFailure(err error) diagnostics.Failure {
+	var typed *ProviderError
+	if errors.As(err, &typed) {
+		failure := typed.Diagnostic()
+		if failure.Stage == "" {
+			failure.Stage = diagnostics.StageTranslate
+		}
+		if failure.Code == "" {
+			failure.Code = "translation_provider_failed"
+		}
+		if failure.Message == "" {
+			failure.Message = typed.Error()
+		}
+		return failure
+	}
+	return diagnostics.Failure{
+		Stage: diagnostics.StageTranslate, Code: "translation_provider_failed",
+		Message: "translation provider failed", Cause: diagnostics.Redact(err.Error()),
+	}
+}
+
+func contentFailure(err error) diagnostics.Failure {
+	return diagnostics.Failure{Stage: diagnostics.StageContent, Code: "content_scope_invalid", Message: "page content could not be selected", Cause: diagnostics.Redact(err.Error())}
+}
+
+func writeFailure(err error) diagnostics.Failure {
+	return diagnostics.Failure{Stage: diagnostics.StageWrite, Code: "translation_write_failed", Message: "translated page could not be written", Cause: diagnostics.Redact(err.Error())}
+}
+
+func responseFailure(subcode string, attempts []diagnostics.Attempt) diagnostics.Failure {
+	return diagnostics.Failure{
+		Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Subcode: subcode,
+		Message: "model response format invalid", Retryable: true, Attempts: append([]diagnostics.Attempt(nil), attempts...),
+	}
+}
+
+func publicFailure(failure diagnostics.Failure) diagnostics.Failure {
+	failure.RunID = diagnostics.Redact(failure.RunID)
+	failure.URL = diagnostics.Redact(failure.URL)
+	failure.RelPath = diagnostics.Redact(failure.RelPath)
+	failure.Code = diagnostics.Redact(failure.Code)
+	failure.Subcode = diagnostics.Redact(failure.Subcode)
+	failure.Message = diagnostics.Redact(failure.Message)
+	failure.Cause = diagnostics.Redact(failure.Cause)
+	failure.ResponsePreview = diagnostics.Preview(failure.ResponsePreview, 1024)
+	for index := range failure.Attempts {
+		failure.Attempts[index].Action = diagnostics.Redact(failure.Attempts[index].Action)
+		failure.Attempts[index].Outcome = diagnostics.Redact(failure.Attempts[index].Outcome)
+	}
+	for index := range failure.Advice {
+		failure.Advice[index] = diagnostics.Redact(failure.Advice[index])
+	}
+	return failure
+}
+
+// translateAdaptive isolates malformed provider responses without discarding good work.
+func (runner *runCoordinator) translateAdaptive(ctx context.Context, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt) (map[string]string, int, *diagnostics.Failure, error) {
+	return runner.translateAdaptiveItems(ctx, document, items, attempts, false)
+}
+
+func (runner *runCoordinator) translateAdaptiveItems(ctx context.Context, document *SegmentDocument, items []keyedSegment, attempts *[]diagnostics.Attempt, singletonRetry bool) (map[string]string, int, *diagnostics.Failure, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	batch := make([]Segment, len(items))
+	for index := range items {
+		batch[index] = items[index].segment
+	}
+	result, providerErr := runner.provider.Translate(ctx, batch, runner.cfg.TargetLanguage, runner.glossary)
+	requests := result.APIRequests
+	if providerErr != nil {
+		*attempts = append(*attempts, diagnostics.Attempt{Action: "translate_batch", Outcome: "failed", Count: len(batch)})
+		if ctx.Err() != nil || errors.Is(providerErr, context.Canceled) || errors.Is(providerErr, context.DeadlineExceeded) {
+			return nil, requests, nil, providerErr
+		}
+		var typed *ProviderError
+		if errors.As(providerErr, &typed) && (typed.Kind == ProviderErrorAuthentication || typed.Kind == ProviderErrorRequestValidation) {
+			return nil, requests, nil, providerErr
+		}
+		failure := classifyProviderFailure(providerErr)
+		failure.Attempts = append(failure.Attempts, (*attempts)...)
+		if errors.As(providerErr, &typed) && typed.Kind == ProviderErrorResponseValidation && len(items) > 1 {
+			middle := len(items) / 2
+			left, leftRequests, leftFailure, leftErr := runner.translateAdaptiveItems(ctx, document, items[:middle], attempts, false)
+			requests += leftRequests
+			if leftErr != nil {
+				return left, requests, leftFailure, leftErr
+			}
+			right, rightRequests, rightFailure, rightErr := runner.translateAdaptiveItems(ctx, document, items[middle:], attempts, false)
+			requests += rightRequests
+			if rightErr != nil {
+				return right, requests, rightFailure, rightErr
+			}
+			if left == nil {
+				left = make(map[string]string)
+			}
+			for id, translated := range right {
+				left[id] = translated
+			}
+			if leftFailure != nil {
+				return left, requests, leftFailure, nil
+			}
+			if rightFailure != nil {
+				return right, requests, rightFailure, nil
+			}
+			return left, requests, nil, nil
+		}
+		return nil, requests, &failure, nil
+	}
+	*attempts = append(*attempts, diagnostics.Attempt{Action: "translate_batch", Outcome: "succeeded", Count: len(batch)})
+	if result.APIRequests < 0 || !validBatchTranslations(batch, result.Translations) {
+		failure := responseFailure(ResponseItemCountMismatch, *attempts)
+		return nil, requests, &failure, nil
+	}
+	translations := make(map[string]string, len(items))
+	invalid := make([]keyedSegment, 0, len(items))
+	for _, item := range items {
+		translated := result.Translations[item.segment.ID]
+		if !validDocumentSegment(document, item.segment.ID, translated) {
+			invalid = append(invalid, item)
+			continue
+		}
+		stored, err := runner.cache.PutIfAbsent(item.key, translated)
+		if err != nil {
+			return nil, requests, nil, err
+		}
+		translations[item.segment.ID] = stored
+	}
+	for _, item := range invalid {
+		if len(items) == 1 && singletonRetry {
+			translated, fallbackRequests, fallbackErr := runner.translateTextNodes(ctx, item.segment)
+			requests += fallbackRequests
+			if fallbackErr != nil {
+				if ctx.Err() != nil || errors.Is(fallbackErr, context.Canceled) || errors.Is(fallbackErr, context.DeadlineExceeded) {
+					return nil, requests, nil, fallbackErr
+				}
+				failure := classifyProviderFailure(fallbackErr)
+				failure.Attempts = append(failure.Attempts, (*attempts)...)
+				return nil, requests, &failure, nil
+			}
+			if !validDocumentSegment(document, item.segment.ID, translated) {
+				failure := responseFailure(ResponseProtectedMarker, *attempts)
+				return nil, requests, &failure, nil
+			}
+			stored, err := runner.cache.PutIfAbsent(item.key, translated)
+			if err != nil {
+				return nil, requests, nil, err
+			}
+			translations[item.segment.ID] = stored
+			continue
+		}
+		single, singletonRequests, singletonFailure, singletonErr := runner.translateAdaptiveItems(ctx, document, []keyedSegment{item}, attempts, true)
+		requests += singletonRequests
+		if singletonErr != nil || singletonFailure != nil {
+			return nil, requests, singletonFailure, singletonErr
+		}
+		for id, translated := range single {
+			translations[id] = translated
+		}
+	}
+	return translations, requests, nil, nil
 }
 
 func validBatchTranslations(segments []Segment, translations map[string]string) bool {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/tamnd/kage/diagnostics"
 )
 
 // Scope controls which visible page text is eligible for translation.
@@ -29,11 +30,14 @@ type Config struct {
 	MaxPages       int
 	Include        []string
 	Exclude        []string
+	ExactPaths     []string
 	GlossaryPath   string
 	Model          string
 	BatchSize      int
 	Workers        int
 	Reserved       string
+	FailureSink    diagnostics.Sink
+	RunID          string
 }
 
 // DefaultConfig returns conservative defaults for a Chinese translation.
@@ -103,6 +107,11 @@ func (c Config) Validate() error {
 	for _, pattern := range append(append([]string{}, c.Include...), c.Exclude...) {
 		if pattern == "" || !doublestar.ValidatePattern(normalizePattern(pattern)) {
 			return fmt.Errorf("translation path pattern is invalid")
+		}
+	}
+	for _, rel := range c.ExactPaths {
+		if !safeRelativePath(filepath.ToSlash(strings.TrimSpace(rel))) {
+			return fmt.Errorf("translation exact path is invalid")
 		}
 	}
 	return nil

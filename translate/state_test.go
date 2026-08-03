@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/tamnd/kage/diagnostics"
 )
 
 func TestConfigFingerprintIsDeterministicAndSemantic(t *testing.T) {
@@ -297,6 +299,58 @@ func TestReportSortsPathsAndOmitsSensitiveContent(t *testing.T) {
 
 	tooLarge := Report{Selected: []string{strings.Repeat("x", int(maxReportBytes))}}
 	if err := SaveReport(root, tooLarge); err == nil {
+		t.Fatal("oversized report was accepted")
+	}
+}
+
+func TestReportSchema2RoundTripAndCompatibility(t *testing.T) {
+	root := t.TempDir()
+	if _, exists, err := LoadReport(root); err != nil || exists {
+		t.Fatalf("missing report = exists %v, err %v", exists, err)
+	}
+	report := Report{
+		SchemaVersion: 2,
+		Selected:      []string{"b/index.html", "a/index.html"},
+		Failed:        []string{"b/index.html", "a/index.html"},
+		Failures: []PageFailure{
+			{RelPath: "b/index.html", Detail: diagnostics.Failure{
+				Stage: diagnostics.StageValidate, Code: "model_response_format_invalid", Message: "api_key=sk-sensitive-sentinel", Internal: &diagnostics.Internal{ResponseBody: "private source prose"},
+			}},
+			{RelPath: "a/index.html", Detail: diagnostics.Failure{Stage: diagnostics.StageValidate, Code: "model_response_format_invalid"}},
+		},
+	}
+	if err := SaveReport(root, report); err != nil {
+		t.Fatal(err)
+	}
+	got, exists, err := LoadReport(root)
+	if err != nil || !exists || got.Failures[0].Detail.Code != report.Failures[0].Detail.Code {
+		t.Fatalf("got=%+v exists=%v err=%v", got, exists, err)
+	}
+	if !reflect.DeepEqual(got.Selected, []string{"a/index.html", "b/index.html"}) {
+		t.Fatalf("selected = %v", got.Selected)
+	}
+	if got.Failures[0].RelPath != "a/index.html" {
+		t.Fatalf("failures were not sorted: %+v", got.Failures)
+	}
+	data, err := os.ReadFile(metadataPath(root, "report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "private source prose") || strings.Contains(string(data), "sk-sensitive-sentinel") {
+		t.Fatal("report serialized internal diagnostics")
+	}
+
+	path := metadataPath(root, "report.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":2,"unknown":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadReport(root); err == nil {
+		t.Fatal("report with unknown fields was accepted")
+	}
+	if err := os.Truncate(path, maxReportBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadReport(root); err == nil {
 		t.Fatal("oversized report was accepted")
 	}
 }
